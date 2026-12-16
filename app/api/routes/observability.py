@@ -54,9 +54,11 @@ def health_detailed(db: Session = Depends(get_db)):
         checks["llm"] = f"error: {e}"
 
     # Scheduler
-    from app.core.config import get_settings
+    from app.core.runtime_config import get_config
+    from app.notifications.email import EmailProvider
+    from app.notifications.telegram import TelegramProvider
 
-    s = get_settings()
+    s = get_config()
     checks["scheduler"] = {
         "enabled": s.scheduler_enabled,
         "interval_minutes": s.scheduler_interval_minutes,
@@ -65,8 +67,8 @@ def health_detailed(db: Session = Depends(get_db)):
 
     # Providers notificação
     checks["notifications"] = {
-        "telegram": bool(s.telegram_bot_token and s.telegram_chat_id),
-        "email": bool(s.smtp_host and s.smtp_to),
+        "telegram": TelegramProvider().is_enabled(),
+        "email": EmailProvider().is_enabled(),
     }
 
     # Stats rápidas

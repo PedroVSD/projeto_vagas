@@ -6,7 +6,7 @@
 
   const state = {
     view: "dashboard",
-    jobs: { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", threshold: 60 },
+    jobs: { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", match: "", threshold: "" },
     jobsItems: [],
     notif: { offset: 0, limit: 20, total: 0, items: [] },
     sources: [],
@@ -18,10 +18,11 @@
   const pageMeta = {
     dashboard: ["Dashboard", "Visão geral da operação, saúde do sistema e últimas execuções"],
     jobs: ["Vagas", "Consulte recomendações, liste vagas e faça busca textual"],
-    sources: ["Fontes", "Ingestão, preview e queries configuradas por país"],
+    sources: ["Fontes", "De onde as vagas vêm: adicione, teste e colete"],
     notifications: ["Notificações", "Providers, digest e histórico de envios"],
     llm: ["Scoring / LLM", "Status do provedor, classificação e recomputação de scores"],
     worker: ["Worker", "Status do scheduler e execução manual do pipeline"],
+    settings: ["Configurações", "Perfil, buscas, fontes, pontuação, LLM, avisos e agenda"],
     system: ["Sistema", "Health, observabilidade, métricas e atalhos da API"],
   };
 
@@ -52,12 +53,43 @@
 
   const fmtNum = (v) => (v === null || v === undefined || v === "" || Number.isNaN(Number(v))) ? "—" : Number(v).toLocaleString("pt-BR");
 
+  /* nível de match a partir da classificação da API */
+  const MATCH = {
+    excelente: ["high", "Alto"], muito_relevante: ["high", "Alto"],
+    relevante: ["medium", "Médio"],
+    talvez_relevante: ["low", "Baixo"], ignorar: ["low", "Baixo"],
+  };
+  const matchOf = (classification) => MATCH[classification] || ["none", "Sem nota"];
+
   const badgeClass = (v) => {
     const s = String(v ?? "").toLowerCase();
-    if (["ok", "sent", "excelente", "enabled", "true", "connected", "ativo"].includes(s)) return "ok";
-    if (["failed", "error", "err", "ignorar", "offline", "false", "disabled", "desabilitado"].includes(s)) return "err";
-    if (["pending", "warn", "relevante", "talvez_relevante", "muito_relevante", "checking"].includes(s)) return s === "relevante" || s === "talvez_relevante" || s === "muito_relevante" ? s : "warn";
-    return "muito_relevante";
+    if (MATCH[s]) return MATCH[s][0];
+    if (["ok", "sent", "enabled", "true", "connected", "ativo"].includes(s)) return "ok";
+    if (["failed", "error", "err", "offline"].includes(s)) return "err";
+    return "warn";
+  };
+
+  const MODALITY = { remoto: "Remoto", remoto_brasil: "Remoto (BR/LatAm)", hibrido: "Híbrido", presencial: "Presencial" };
+  const SENIORITY = { intern: "Estágio", trainee: "Trainee", entry_level: "Entry-level", junior: "Júnior", pleno: "Pleno", senior: "Sênior", staff: "Staff" };
+
+  /* descrições podem vir em HTML: mostra só o texto (DOMParser não executa nada) */
+  const plain = (html) => {
+    const parse = (v) => new DOMParser().parseFromString(v.replace(/<(br|\/p|\/li|\/h\d|\/div)[^>]*>/gi, "\n"), "text/html").body.textContent;
+    let text = String(html ?? "");
+    if (/[<&]/.test(text)) text = parse(text);
+    if (/<\w+[^>]*>/.test(text)) text = parse(text);
+    return text.replace(/[ \t\u00a0]+/g, " ").replace(/\s*\n\s*\n\s*/g, "\n\n").trim();
+  };
+
+  const scoreTile = (score, classification) => {
+    const [level, label] = matchOf(classification);
+    return `<div class="score m-${level}" title="Match: ${label}"><b>${esc(score ?? "—")}</b><span>${label}</span></div>`;
+  };
+
+  const metaLine = (job) => {
+    const company = job.company_name || job.company;
+    return `<div class="job-meta">${company ? `<span class="company">${esc(company)}</span>` : ""}
+      ${[job.location, MODALITY[job.modality] || job.modality, SENIORITY[job.seniority] || job.seniority].filter(Boolean).map((v) => `<span>${esc(v)}</span>`).join("")}</div>`;
   };
 
   const toast = (message, type = "ok") => {
@@ -86,15 +118,21 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
+    const token = sessionStorage.getItem("apiToken");
+    if (token) opts.headers["Authorization"] = "Bearer " + token;
     const res = await fetch(path, opts);
     const raw = await res.text();
+    if (res.status === 401) askToken(Boolean(token));
     if (!res.ok) {
       let detail = raw;
+      let parsed = null;
       try {
-        const parsed = JSON.parse(raw);
+        parsed = JSON.parse(raw);
         detail = parsed.detail || parsed.error || JSON.stringify(parsed);
       } catch { /* raw */ }
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      const error = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      error.fields = parsed?.detail?.errors || null;
+      throw error;
     }
     if (text) return raw;
     if (!raw) return null;
@@ -129,6 +167,30 @@
     openModal(title, jsonBlock(data));
   };
 
+  function askToken(rejected) {
+    if ($("#tokenForm")) return;
+    openModal("Acesso protegido", `
+      <form id="tokenForm" class="stack">
+        <p class="muted">${rejected ? "O token não foi aceito. " : ""}Informe o valor de API_TOKEN definido no .env. Ele fica guardado só nesta aba.</p>
+        <div class="field"><label for="tokenInput">Token</label><input id="tokenInput" type="password" autocomplete="current-password" required /></div>
+        <div class="row"><button class="btn primary" type="submit">Entrar</button></div>
+      </form>`);
+    $("#tokenForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      sessionStorage.setItem("apiToken", $("#tokenInput").value.trim());
+      location.reload();
+    });
+    $("#tokenInput").focus();
+  }
+
+  const settings = window.createSettings({
+    api, esc, toast, setBusy,
+    onSaved: () => {
+      // outras telas mostram valores de configuração: recarrega na próxima visita
+      $$(".view").forEach((v) => { if (v.id !== "view-settings") delete v.dataset.loaded; });
+    },
+  });
+
   /* ---------- routing ---------- */
 
   const loaders = {
@@ -138,6 +200,7 @@
     notifications: loadNotifications,
     llm: loadLlm,
     worker: loadWorker,
+    settings: () => settings.load(),
     system: loadSystem,
   };
 
@@ -185,7 +248,7 @@
       api("/health/detailed"),
       api("/worker/status"),
       api("/scoring/llm/status"),
-      api("/jobs/recommended?threshold=60&limit=5"),
+      api("/jobs/recommended?limit=5"),
     ]);
     const [obs, detailed, worker, llm, top] = results.map((r) => r.status === "fulfilled" ? r.value : null);
     const obsError = results[0].status === "rejected" ? results[0].reason.message : null;
@@ -204,33 +267,23 @@
     } else {
       const by = stats.by_classification || {};
       const rows = [
-        ["excelente", "Excelente", by.excelente || 0],
-        ["muito_relevante", "Muito relevante", by.muito_relevante || 0],
-        ["relevante", "Relevante", by.relevante || 0],
-        ["talvez_relevante", "Talvez relevante", by.talvez_relevante || 0],
-        ["ignorar", "Ignorar", by.ignorar || 0],
+        ["high", "Match alto", (by.excelente || 0) + (by.muito_relevante || 0)],
+        ["medium", "Match médio", by.relevante || 0],
+        ["low", "Match baixo", (by.talvez_relevante || 0) + (by.ignorar || 0)],
       ];
       const total = rows.reduce((acc, r) => acc + r[2], 0) || 1;
       $("#dashScoredHint").textContent = `${fmtNum(rows.reduce((a, r) => a + r[2], 0))} vagas classificadas`;
       $("#dashClassification").innerHTML = `<div class="bars">${rows.map(([key, label, value]) => `
         <div class="bar-row">
-          <span class="muted">${label}</span>
-          <div class="bar-track"><div class="bar-fill ${key}" style="width:${Math.max(2, Math.round(value / total * 100))}%"></div></div>
-          <span class="mono">${value}</span>
+          <span>${label}</span>
+          <div class="bar-track"><div class="bar-fill m-${key}" style="width:${value ? Math.max(1, value / total * 100) : 0}%"></div></div>
+          <span>${fmtNum(value)}</span>
         </div>`).join("")}</div>`;
       renderRuns(stats.recent_runs || []);
     }
 
-    // quick status
     const d = detailed || {};
     const notif = d.notifications || {};
-    $("#dashQuickStatus").innerHTML = [
-      statusRow("Banco de dados", d.db || "indisponível", d.db === "ok" ? "ok" : "err"),
-      statusRow("Scheduler", d.scheduler?.enabled ? "ativo" : "desativado", d.scheduler?.enabled ? "ok" : "warn"),
-      statusRow("Telegram", notif.telegram ? "habilitado" : "desabilitado", notif.telegram ? "ok" : "warn"),
-      statusRow("Email", notif.email ? "habilitado" : "desabilitado", notif.email ? "ok" : "warn"),
-    ].join("");
-
     $("#dashStatus").innerHTML = [
       statusRow("API", $("#topHealth").textContent || "—", $("#topHealth").textContent.includes("offline") ? "err" : "ok"),
       statusRow("Banco", d.db || "—", d.db === "ok" ? "ok" : "err"),
@@ -242,15 +295,13 @@
 
     if (top && top.items) {
       $("#dashTop").innerHTML = top.items.length
-        ? `<div class="stack">${top.items.map((j) => `
-            <div class="row between" style="align-items:flex-start;border-bottom:1px solid var(--border-soft);padding-bottom:10px">
-              <div style="min-width:0">
-                <div style="font-size:13px;font-weight:650" class="truncate">${esc(j.title)}</div>
-                <div class="small muted">${esc(j.location || "—")} • ${esc(j.modality || "—")} • ${esc(j.seniority || "—")}</div>
-              </div>
+        ? top.items.map((j) => `
+            <article class="job compact">
+              ${scoreTile(j.final_score, j.classification)}
+              <div><h3>${esc(j.title)}</h3>${metaLine(j)}</div>
               <button class="btn small ghost" data-action="job-detail" data-id="${esc(j.id)}" type="button">Detalhes</button>
-            </div>`).join("")}</div>`
-        : '<div class="empty">Nenhuma vaga recomendada ainda. Rode o pipeline ou ingira fontes.</div>';
+            </article>`).join("")
+        : '<div class="empty">Nenhuma vaga recomendada ainda. Rode o pipeline ou colete de uma fonte.</div>';
     } else {
       $("#dashTop").innerHTML = '<div class="empty">Não foi possível carregar recomendações.</div>';
     }
@@ -280,31 +331,25 @@
 
   function jobCard(job) {
     const techs = Array.isArray(job.technologies) ? job.technologies.slice(0, 7) : [];
-    const url = safeUrl(job.url);
-    return `<article class="job-card">
-      <div class="row between" style="align-items:flex-start">
+    const description = plain(job.description);
+    return `<article class="job">
+      ${scoreTile(job.final_score, job.classification)}
+      <div>
         <h3>${esc(job.title || "Sem título")}</h3>
-        <span class="badge">#${esc(job.id ?? "—")}</span>
+        ${metaLine(job)}
+        ${description ? `<p class="job-desc">${esc(description.slice(0, 320))}</p>` : ""}
+        ${techs.length ? `<div class="chips">${techs.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
+        <div class="job-note muted">Encontrada em ${esc(fmtDate(job.first_seen_at))}</div>
       </div>
-      <div class="job-meta">
-        <span>${esc(job.location || "Local não informado")}</span>
-        <span>•</span><span>${esc(job.modality || "modalidade n/d")}</span>
-        <span>•</span><span>${esc(job.seniority || "senioridade n/d")}</span>
-      </div>
-      ${techs.length ? `<div class="chips">${techs.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
-      ${job.description ? `<p class="job-desc">${esc(job.description).slice(0, 220)}${job.description.length > 220 ? "…" : ""}</p>` : ""}
-      <div class="job-foot">
-        <span class="small muted">${esc(fmtDate(job.first_seen_at))}</span>
-        <div class="row">
-          <button class="btn small ghost" data-action="job-detail" data-id="${esc(job.id)}" type="button">Detalhes</button>
-          <a class="btn small" href="${esc(url)}" target="_blank" rel="noopener">Candidatura</a>
-        </div>
+      <div class="job-actions">
+        <button class="btn small ghost" data-action="job-detail" data-id="${esc(job.id)}" type="button">Detalhes</button>
+        <a class="btn small" href="${esc(safeUrl(job.url))}" target="_blank" rel="noopener">Ver vaga</a>
       </div>
     </article>`;
   }
 
   async function loadJobs() {
-    const { mode, threshold, limit, seniority, modality, q } = state.jobs;
+    const { mode, threshold, limit, seniority, modality, match, q } = state.jobs;
     $("#jobsPage").textContent = "—";
     $("#jobsList").innerHTML = '<div class="loader"><span class="spinner"></span> carregando vagas</div>';
     try {
@@ -317,11 +362,12 @@
         }
         data = await api(`/jobs/search/text?q=${encodeURIComponent(q.trim())}`);
       } else if (mode === "recommended") {
-        data = await api(`/jobs/recommended?threshold=${encodeURIComponent(threshold)}&limit=${encodeURIComponent(limit)}`);
+        data = await api(`/jobs/recommended?limit=${encodeURIComponent(limit)}${threshold === "" ? "" : `&threshold=${encodeURIComponent(threshold)}`}`);
       } else {
         const params = new URLSearchParams({ limit: String(limit), offset: String(state.jobs.offset) });
         if (seniority) params.set("seniority", seniority);
         if (modality) params.set("modality", modality);
+        if (match) params.set("match", match);
         data = await api(`/jobs?${params.toString()}`);
       }
       const items = Array.isArray(data) ? data : (data.items || []);
@@ -330,9 +376,9 @@
       $("#jobsCount").textContent = `${fmtNum(items.length)} resultado(s) de ${fmtNum(state.jobs.total)}`;
       $("#jobsPage").textContent = mode === "recommended" || mode === "search"
         ? "sem paginação"
-        : `offset ${state.jobs.offset}`;
+        : `página ${Math.floor(state.jobs.offset / limit) + 1} de ${Math.max(1, Math.ceil(state.jobs.total / limit))}`;
       $("#jobsList").innerHTML = items.length
-        ? `<div class="jobs-grid">${items.map(jobCard).join("")}</div>`
+        ? items.map(jobCard).join("")
         : '<div class="empty">Nenhuma vaga encontrada com esses filtros.</div>';
       $("#jobsPrev").disabled = state.jobs.offset <= 0 || mode !== "all";
       $("#jobsNext").disabled = mode !== "all" || state.jobs.offset + limit >= state.jobs.total;
@@ -348,25 +394,22 @@
       const job = await api(`/jobs/${encodeURIComponent(id)}`);
       const techs = Array.isArray(job.technologies) ? job.technologies : [];
       openModal(`Vaga #${esc(job.id)}`, `
-        <h4 style="margin:0 0 4px;font-size:17px">${esc(job.title)}</h4>
-        <div class="job-meta" style="margin-bottom:12px">
-          <span>${esc(job.location || "—")}</span><span>•</span>
-          <span>${esc(job.modality || "—")}</span><span>•</span>
-          <span>${esc(job.seniority || "—")}</span>
-        </div>
-        ${techs.length ? `<div class="chips" style="margin:0 0 14px">${techs.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
+        <article class="job">
+          ${scoreTile(job.final_score, job.classification)}
+          <div><h3>${esc(job.title)}</h3>${metaLine(job)}
+          ${techs.length ? `<div class="chips">${techs.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}</div>
+        </article>
         <div class="status-list">
-          ${statusRow("ID", job.id, "ok")}
-          ${statusRow("Fingerprint", String(job.fingerprint || "—").slice(0, 24) + "…", "ok")}
-          ${statusRow("Primeira coleta", fmtDate(job.first_seen_at), "ok")}
-          ${statusRow("Última coleta", fmtDate(job.last_seen_at), "ok")}
+          ${statusRow("Fonte", job.source_name || "—")}
+          ${statusRow("Primeira coleta", fmtDate(job.first_seen_at))}
+          ${statusRow("Última coleta", fmtDate(job.last_seen_at))}
         </div>
         <div class="divider"></div>
-        <p style="color:#b8c5d8;font-size:13px;white-space:pre-wrap">${esc(job.description || "Sem descrição.")}</p>
+        <p class="job-full">${esc(plain(job.description) || "Sem descrição.")}</p>
         ${detailsBlock("Resposta completa (JSON)", job)}
       `, `
         <button class="btn small" data-action="recompute-job" data-id="${esc(job.id)}" type="button">Recomputar score</button>
-        <a class="btn small primary" href="${esc(safeUrl(job.url))}" target="_blank" rel="noopener">Abrir candidatura</a>
+        <a class="btn small primary" href="${esc(safeUrl(job.url))}" target="_blank" rel="noopener">Ver vaga</a>
       `);
     } catch (e) {
       openModal("Erro", `<div class="empty">${esc(e.message)}</div>`);
@@ -380,26 +423,27 @@
     try {
       const data = await api("/sources");
       state.sources = data.sources || [];
-      $("#sourcesCount").textContent = `${state.sources.length} fontes ativas`;
-      $("#sourcesList").innerHTML = state.sources.length ? state.sources.map((s) => `
+      $("#sourcesCount").textContent = `${state.sources.filter((s) => s.enabled).length} de ${state.sources.length} ativas`;
+      const groups = [...new Set(state.sources.map((s) => s.group))];
+      $("#sourcesList").innerHTML = groups.map((g) => `
+        <div class="source-group">${esc(g)}</div>
+        ${state.sources.filter((s) => s.group === g).map((s) => `
         <div class="source-card">
-          <div style="display:flex;gap:10px;align-items:flex-start;min-width:0">
-            <label class="check" title="Selecionar para ingestão">
-              <input type="checkbox" class="source-check" value="${esc(s.name)}" />
-            </label>
-            <div style="min-width:0">
-              <h4>${esc(s.name)}</h4>
-              <p>${esc(s.description || "Sem descrição.")}</p>
-            </div>
+          <input type="checkbox" class="source-check" value="${esc(s.name)}" aria-label="Selecionar ${esc(s.label)}" />
+          <div class="grow">
+            <h4>${esc(s.label)}</h4>
+            ${s.custom || s.description !== s.label ? `<p>${esc(s.description.replace(s.label + ", ", ""))}</p>` : ""}
           </div>
-          <div class="row" style="flex:0 0 auto">
-            <button class="btn small ghost" data-action="preview-source" data-source="${esc(s.name)}" type="button">Preview</button>
-            <button class="btn small primary" data-action="ingest-source" data-source="${esc(s.name)}" type="button">Ingerir</button>
+          <label class="switch small"><input type="checkbox" data-source-enabled="${esc(s.name)}" ${s.enabled ? "checked" : ""} /> Automática</label>
+          <div class="row">
+            <button class="btn small ghost" data-action="preview-source" data-source="${esc(s.name)}" type="button">Prévia</button>
+            <button class="btn small ghost" data-action="ingest-source" data-source="${esc(s.name)}" type="button">Coletar</button>
+            ${s.custom ? `<button class="btn small danger" data-action="remove-source" data-source="${esc(s.name)}" data-label="${esc(s.label)}" type="button">Remover</button>` : ""}
           </div>
-        </div>`).join("") : '<div class="empty">Nenhuma fonte ativa no pipeline padrão.</div>';
+        </div>`).join("")}`).join("");
 
       const select = $("#previewSource");
-      select.innerHTML = state.sources.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
+      select.innerHTML = state.sources.map((s) => `<option value="${esc(s.name)}">${esc(s.label)}</option>`).join("");
     } catch (e) {
       $("#sourcesList").innerHTML = `<div class="empty">Erro ao carregar fontes: ${esc(e.message)}</div>`;
       toast(e.message, "err");
@@ -408,11 +452,11 @@
   }
 
   async function loadQueries() {
-    $("#queriesList").innerHTML = '<div class="loader"><span class="spinner"></span> carregando queries</div>';
+    $("#queriesList").innerHTML = '<div class="loader"><span class="spinner"></span> carregando buscas</div>';
     try {
       const data = await api("/sources/queries");
       state.queries = data.queries || [];
-      $("#queriesCount").textContent = `${fmtNum(data.total ?? state.queries.length)} queries`;
+      $("#queriesCount").textContent = `${fmtNum(data.total ?? state.queries.length)} buscas`;
       renderQueries();
     } catch (e) {
       $("#queriesList").innerHTML = `<div class="empty">Erro ao carregar queries: ${esc(e.message)}</div>`;
@@ -424,41 +468,101 @@
     const list = state.queries.filter((q) => !filter || String(q.query || "").toLowerCase().includes(filter) || String(q.family || "").toLowerCase().includes(filter));
     $("#queriesList").innerHTML = list.length ? list.map((q) => `
       <div class="query-item">
-        <div class="f">${esc(q.family || "geral")}</div>
+        <div class="f">${esc(q.family || "geral")}${q.enabled === false ? " (desativada)" : ""}</div>
         <div class="q">${esc(q.query || "")}</div>
       </div>`).join("") : '<div class="empty">Nenhuma query corresponde ao filtro.</div>';
   }
 
+  const newSource = () => {
+    const fields = Object.fromEntries($$("[data-src-field]").map((el) => [el.dataset.srcField, el.value.trim()]));
+    return {
+      name: $("#srcName").value.trim(),
+      url: $("#srcUrl").value.trim(),
+      fields: Object.values(fields).some(Boolean) ? fields : null,
+    };
+  };
+
+  function toggleAddSource(open) {
+    $("#addSourceCard").hidden = !open;
+    $("#view-sources > .grid").classList.toggle("mt", open);
+    if (open) { window.scrollTo(0, 0); $("#srcName").focus(); } else $("#addSourceOpen").focus();
+  }
+
+  async function submitSource(save) {
+    const form = $("#addSourceForm");
+    if (!form.reportValidity()) return;
+    const btn = save ? $("#addSourceSave") : $("#addSourceTest");
+    const result = $("#addSourceResult");
+    setBusy(btn, true, "lendo a fonte");
+    result.innerHTML = "";
+    try {
+      if (save) {
+        const r = await api("/sources/custom", { method: "POST", body: newSource() });
+        toast(`Fonte adicionada: ${r.kind}, ${fmtNum(r.collected)} vagas disponíveis.`);
+        form.reset();
+        toggleAddSource(false);
+        loadSources();
+      } else {
+        const r = await api("/sources/custom/test", { method: "POST", body: newSource() });
+        state.preview = r.preview;
+        result.innerHTML = `<div class="source-result"><b>${esc(r.kind)}</b>, ${fmtNum(r.collected)} vagas encontradas${r.collected ? ". As primeiras:" : "."}</div>${previewList(r.preview)}`;
+      }
+    } catch (e) {
+      result.innerHTML = `<div class="source-result err">${esc(e.message)}</div>`;
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  async function setSourceEnabled(input) {
+    const name = input.dataset.sourceEnabled;
+    input.disabled = true;
+    try {
+      await api(`/sources/${encodeURIComponent(name)}`, { method: "PATCH", body: { enabled: input.checked } });
+      state.sources.find((s) => s.name === name).enabled = input.checked;
+      $("#sourcesCount").textContent = `${state.sources.filter((s) => s.enabled).length} de ${state.sources.length} ativas`;
+      if (!settings.hasDraft()) delete $("#view-settings").dataset.loaded;
+    } catch (e) {
+      input.checked = !input.checked;
+      toast(e.message, "err");
+    } finally {
+      input.disabled = false;
+    }
+  }
+
+  async function removeSource(name, label) {
+    if (!window.confirm(`Remover a fonte “${label}”? As vagas já coletadas continuam salvas.`)) return;
+    try {
+      await api(`/sources/custom/${encodeURIComponent(name)}`, { method: "DELETE" });
+      toast("Fonte removida.");
+      loadSources();
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  const previewList = (items) => items.map((it, idx) => `
+    <article class="job">
+      ${scoreTile(it.score, it.classification)}
+      <div>
+        <h3>${esc(it.title || "Sem título")}</h3>
+        ${metaLine(it)}
+        ${it.relevant === false ? `<div class="job-note"><b>Seria descartada:</b> ${esc(it.discard_reason)}</div>` : ""}
+        <div class="job-note"><button class="link-btn" data-action="preview-json" data-index="${idx}" type="button">Ver pontuação</button> &nbsp; <a href="${esc(safeUrl(it.url))}" target="_blank" rel="noopener">Ver vaga</a></div>
+      </div>
+    </article>`).join("");
+
   async function previewSource(name, btn) {
     if (!name) return;
-    setBusy(btn, true, "gerando preview");
-    $("#previewResult").innerHTML = '<div class="loader"><span class="spinner"></span> executando coleta e scoring</div>';
+    setBusy(btn, true, "lendo");
+    $("#previewResult").innerHTML = '<div class="loader"><span class="spinner"></span> lendo a fonte</div>';
     try {
       const data = await api(`/sources/preview/${encodeURIComponent(name)}`);
       state.preview = data.preview || [];
-      const items = state.preview;
-      $("#previewResult").innerHTML = items.length ? `
-        <div class="small muted" style="margin-bottom:10px">Fonte <b>${esc(data.source)}</b> • coletadas ${fmtNum(data.collected)} • exibindo ${items.length}</div>
-        <div class="stack">${items.map((it, idx) => `
-          <div class="job-card">
-            <div class="row between" style="align-items:flex-start">
-              <h3>${esc(it.title || "Sem título")}</h3>
-              <span class="badge ${badgeClass(it.classification)}">${esc(it.score)}/100 • ${esc(it.classification || "—")}</span>
-            </div>
-            <div class="job-meta">
-              <span>${esc(it.company || "—")}</span><span>•</span>
-              <span>${esc(it.location || "—")}</span><span>•</span>
-              <span>${esc(it.modality || "—")}</span><span>•</span>
-              <span>${esc(it.seniority || "—")}</span>
-            </div>
-            ${(it.technologies || []).length ? `<div class="chips">${it.technologies.slice(0, 8).map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
-            <div class="row between">
-              <button class="btn small ghost" data-action="preview-json" data-index="${idx}" type="button">Ver breakdown</button>
-              <a class="btn small" href="${esc(safeUrl(it.url))}" target="_blank" rel="noopener">Abrir vaga</a>
-            </div>
-          </div>`).join("")}</div>` : '<div class="empty">A fonte não retornou vagas no momento.</div>';
+      const label = state.sources.find((s) => s.name === name)?.label || name;
+      $("#previewResult").innerHTML = state.preview.length
+        ? `<div><b>${esc(label)}</b>: ${fmtNum(data.collected)} vagas lidas, mostrando ${state.preview.length}</div>${previewList(state.preview)}`
+        : '<div class="empty">A fonte não retornou vagas no momento.</div>';
     } catch (e) {
-      $("#previewResult").innerHTML = `<div class="empty">Erro no preview: ${esc(e.message)}</div>`;
+      $("#previewResult").innerHTML = `<div class="empty">Erro na prévia: ${esc(e.message)}</div>`;
       toast(e.message, "err");
     } finally {
       setBusy(btn, false);
@@ -485,20 +589,14 @@
 
     if (digest) {
       $("#notifDigest").innerHTML = `
-        <div class="kpi-grid" style="grid-template-columns:repeat(2,1fr);margin-bottom:12px">
+        <div class="kpi-grid compact">
           <div class="kpi"><div class="label">Total</div><div class="value">${fmtNum(digest.total)}</div></div>
           <div class="kpi"><div class="label">Altamente relevantes</div><div class="value">${fmtNum(digest.highly_relevant)}</div></div>
           <div class="kpi"><div class="label">Relevantes</div><div class="value">${fmtNum(digest.relevant)}</div></div>
           <div class="kpi"><div class="label">Descartadas</div><div class="value">${fmtNum(digest.discarded)}</div></div>
         </div>
-        ${digest.top?.length ? `<div class="stack">${digest.top.map((j) => `
-          <div class="row between" style="border-bottom:1px solid var(--border-soft);padding-bottom:8px;align-items:flex-start">
-            <div style="min-width:0">
-              <div style="font-weight:650;font-size:13px" class="truncate">${esc(j.title)}</div>
-              <div class="small muted">${esc(j.company || "—")}</div>
-            </div>
-            <span class="badge ${badgeClass(j.classification)}">${esc(j.score)}/100</span>
-          </div>`).join("")}</div>` : '<div class="empty">Nenhuma vaga no top ainda.</div>'}
+        ${digest.top?.length ? digest.top.map((j) => `
+          <article class="job compact">${scoreTile(j.score, j.classification)}<div><h3>${esc(j.title)}</h3>${metaLine(j)}</div></article>`).join("") : '<div class="empty">Nenhuma vaga esperando o próximo resumo.</div>'}
         ${detailsBlock("Digest completo (JSON)", digest)}`;
     } else {
       $("#notifDigest").innerHTML = '<div class="empty">Não foi possível carregar o digest.</div>';
@@ -507,7 +605,7 @@
     if (history) {
       state.notif.items = history.items || [];
       state.notif.total = history.total ?? state.notif.items.length;
-      $("#notifPage").textContent = `offset ${state.notif.offset} • ${fmtNum(state.notif.total)} no total`;
+      $("#notifPage").textContent = `${fmtNum(state.notif.total)} no total`;
       $("#notifPrev").disabled = state.notif.offset <= 0;
       $("#notifNext").disabled = state.notif.offset + state.notif.limit >= state.notif.total;
       $("#notifHistory").innerHTML = state.notif.items.length ? `<table>
@@ -588,7 +686,7 @@
     $("#llmResult").innerHTML = "";
     try {
       const data = await api("/scoring/llm/classify", { method: "POST", body: payload });
-      $("#llmResult").innerHTML = `<div class="row" style="margin-bottom:10px"><span class="badge ${badgeClass(data.recommendation)}">${esc(data.recommendation || "resultado")}</span><span class="badge">score ${esc(data.relevance_score ?? "—")}</span></div>${jsonBlock(data)}`;
+      $("#llmResult").innerHTML = `<div class="row"><span class="badge ${badgeClass(data.recommendation)}">${esc(data.recommendation || "resultado")}</span><span class="badge">score ${esc(data.relevance_score ?? "—")}</span></div>${jsonBlock(data)}`;
       toast("Classificação concluída.");
     } catch (e) {
       $("#llmResult").innerHTML = `<div class="empty">Erro na classificação: ${esc(e.message)}</div>`;
@@ -605,7 +703,6 @@
       const data = await api(`/scoring/recompute/${encodeURIComponent(id)}`, { method: "POST" });
       showJsonModal(`Score recomputado — vaga #${id}`, data);
       toast(`Vaga #${id}: score ${data.final_score ?? "—"}.`);
-      closeModal();
     } catch (e) {
       toast(e.message, "err");
       showJsonModal("Erro ao recomputar", { error: e.message });
@@ -625,8 +722,10 @@
         statusRow("Intervalo", `${s.interval_minutes} min`, "ok"),
         statusRow("Digest", s.digest_enabled ? `${s.digest_time}` : "desativado", s.digest_enabled ? "ok" : "warn"),
         statusRow("Coleta ao iniciar", s.collect_on_start ? "sim" : "não", s.collect_on_start ? "ok" : "warn"),
-        statusRow("Modo", s.mode || "—", "ok"),
-      ].join("") + `<div class="divider"></div><p class="small muted">${esc(s.note || "")}</p>`;
+        statusRow("Próxima coleta", fmtDate(s.process?.next_pipeline), "ok"),
+        statusRow("Próximo digest", fmtDate(s.process?.next_digest), "ok"),
+      ].join("") + (s.process && !s.process.leader
+        ? '<div class="divider"></div><p class="small muted">A agenda está a cargo de outro processo (worker).</p>' : "");
     } catch (e) {
       $("#workerStatus").innerHTML = `<div class="empty">Erro: ${esc(e.message)}</div>`;
     }
@@ -635,7 +734,7 @@
   async function runAction(action, btn) {
     const labels = {
       "run-pipeline": ["POST /worker/run", "rodando pipeline"],
-      "ingest-all": ["POST /sources/ingest", "ingerindo fontes"],
+      "ingest-all": ["POST /sources/ingest", "coletando fontes"],
       "run-digest": ["POST /worker/digest", "executando digest"],
       "recompute-all": ["POST /scoring/recompute-all", "recomputando scores"],
     };
@@ -661,11 +760,10 @@
   }
 
   async function ingestSource(name, btn) {
-    setBusy(btn, true, "ingerindo");
+    setBusy(btn, true, "coletando");
     try {
       const data = await api(`/sources/ingest/${encodeURIComponent(name)}`, { method: "POST" });
-      showJsonModal(`Ingestão — ${name}`, data);
-      toast(`Fonte ${name} ingerida.`);
+      toast(`${fmtNum(data.collected)} vagas lidas: ${fmtNum(data.new)} novas, ${fmtNum(data.duplicates)} repetidas, ${fmtNum(data.discarded)} fora do perfil.`);
       loadDashboard();
     } catch (e) {
       toast(e.message, "err");
@@ -678,10 +776,10 @@
   async function ingestSelected(btn) {
     const names = $$(".source-check:checked").map((el) => el.value);
     if (!names.length) { toast("Selecione ao menos uma fonte.", "err"); return; }
-    setBusy(btn, true, "ingerindo");
+    setBusy(btn, true, "coletando");
     try {
       const data = await api("/sources/ingest", { method: "POST", body: names });
-      showJsonModal("Ingestão das fontes selecionadas", data);
+      showJsonModal("Resultado da coleta", data);
       toast("Ingestão concluída.");
       loadDashboard();
     } catch (e) {
@@ -734,6 +832,8 @@
       const select = $("#previewSource");
       if (select) select.value = name;
       previewSource(name, btn);
+    } else if (action === "remove-source") {
+      removeSource(btn.dataset.source, btn.dataset.label);
     } else if (action === "job-detail") {
       openJobDetail(btn.dataset.id);
     } else if (action === "recompute-job") {
@@ -742,7 +842,7 @@
       location.hash = "#jobs";
     } else if (action === "preview-json") {
       const idx = Number(btn.dataset.index);
-      showJsonModal("Breakdown do preview", state.preview[idx] || {});
+      showJsonModal("Composição da nota", state.preview[idx] || {});
     } else if (action === "notification-json") {
       const idx = Number(btn.dataset.index);
       showJsonModal("Payload da notificação", state.notif.items[idx] || {});
@@ -750,6 +850,7 @@
   });
 
   $("#refreshBtn").addEventListener("click", () => {
+    if (state.view === "settings" && !settings.confirmDiscard()) return;
     const target = $("#view-" + state.view);
     if (target) delete target.dataset.loaded;
     navigate(state.view, { force: true });
@@ -768,7 +869,12 @@
     state.jobs.q = $("#jobsQ").value;
     state.jobs.seniority = $("#jobsSeniority").value;
     state.jobs.modality = $("#jobsModality").value;
-    state.jobs.threshold = Number($("#jobsThreshold").value || 60);
+    state.jobs.match = $("#jobsMatch").value;
+    // estes filtros só existem na listagem completa
+    if (state.jobs.mode === "recommended" && (state.jobs.seniority || state.jobs.modality || state.jobs.match)) {
+      state.jobs.mode = $("#jobsMode").value = "all";
+    }
+    state.jobs.threshold = $("#jobsThreshold").value;
     state.jobs.limit = Number($("#jobsLimit").value || 20);
     state.jobs.offset = 0;
     loadJobs();
@@ -778,9 +884,10 @@
     $("#jobsQ").value = "";
     $("#jobsSeniority").value = "";
     $("#jobsModality").value = "";
-    $("#jobsThreshold").value = 60;
+    $("#jobsMatch").value = "";
+    $("#jobsThreshold").value = "";
     $("#jobsLimit").value = 20;
-    state.jobs = { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", threshold: 60 };
+    state.jobs = { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", match: "", threshold: "" };
     loadJobs();
   });
   $("#jobsQ").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#jobsApply").click(); });
@@ -789,6 +896,11 @@
   $("#jobsMode").addEventListener("change", () => { $("#jobsApply").click(); });
 
   // sources
+  $("#addSourceOpen").addEventListener("click", () => toggleAddSource(true));
+  $("#addSourceClose").addEventListener("click", () => toggleAddSource(false));
+  $("#addSourceTest").addEventListener("click", () => submitSource(false));
+  $("#addSourceForm").addEventListener("submit", (e) => { e.preventDefault(); submitSource(true); });
+  $("#sourcesList").addEventListener("change", (e) => { if (e.target.dataset.sourceEnabled) setSourceEnabled(e.target); });
   $("#previewBtn").addEventListener("click", () => previewSource($("#previewSource").value, $("#previewBtn")));
   $("#queryFilter").addEventListener("input", renderQueries);
 

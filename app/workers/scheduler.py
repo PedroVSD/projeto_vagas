@@ -1,92 +1,118 @@
-"""Fase 5 - Scheduler APScheduler: coleta periódica + digest diário.
+"""Scheduler APScheduler: coleta periódica + digest diário.
 
-Monólito modular: roda no mesmo container da API ou no worker dedicado.
-Inicia automaticamente se SCHEDULER_ENABLED=true.
+Roda dentro da API e/ou no worker dedicado. Só o processo que detém a liderança agenda
+tarefas; os outros ficam de reserva. A configuração é reavaliada a cada poucos segundos,
+então mudanças no painel valem sem reiniciar.
 """
 
 from __future__ import annotations
 
 import logging
 import signal
-import time
+import threading
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from app.core.config import get_settings
+from app.core.locks import Leadership
 from app.core.logging import setup_logging
-from app.workers.runner import run_digest, run_pipeline
+from app.core.runtime_config import get_config
+from app.workers.runner import run_digest, scheduled_pipeline
 
 setup_logging()
 logger = logging.getLogger(__name__)
 
+SYNC_SECONDS = 15
 
-def start_scheduler(block: bool = True):
-    settings = get_settings()
-    if not settings.scheduler_enabled:
-        logger.info("Scheduler desabilitado (SCHEDULER_ENABLED=false)")
-        return None
 
-    scheduler = BackgroundScheduler(timezone="America/Sao_Paulo")
+class SchedulerManager:
+    def __init__(self, leadership: Leadership | None = None):
+        self.scheduler = BackgroundScheduler(timezone="UTC")
+        self.leadership = leadership or Leadership()
+        self._applied: dict[str, tuple] = {}
+        self._started_once = False
 
-    # Job 1: coleta periódica
-    scheduler.add_job(
-        run_pipeline,
-        IntervalTrigger(minutes=settings.scheduler_interval_minutes),
-        id="pipeline",
-        name=f"Pipeline a cada {settings.scheduler_interval_minutes}min",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=300,
-    )
-    logger.info("Scheduler: pipeline a cada %s min", settings.scheduler_interval_minutes)
+    def start(self) -> None:
+        self.scheduler.add_job(
+            self.sync, IntervalTrigger(seconds=SYNC_SECONDS), id="sync", max_instances=1
+        )
+        self.scheduler.start()
+        self.sync()
+        logger.info("Scheduler iniciado")
 
-    # Job 2: digest diário (se habilitado)
-    if settings.digest_enabled:
-        try:
-            hour, minute = map(int, settings.digest_time.split(":"))
-            scheduler.add_job(
-                run_digest,
-                CronTrigger(hour=hour, minute=minute),
-                id="digest",
-                name=f"Digest diário {settings.digest_time}",
-                replace_existing=True,
-                max_instances=1,
-            )
-            logger.info("Scheduler: digest diário %s", settings.digest_time)
-        except Exception as e:
-            logger.warning("Digest time inválido %s: %s", settings.digest_time, e)
+    def shutdown(self, wait: bool = False) -> None:
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=wait)
+        self.leadership.release()
 
-    scheduler.start()
-    logger.info("Scheduler iniciado (APScheduler)")
+    def sync(self) -> None:
+        """Alinha as tarefas agendadas à configuração atual."""
+        cfg = get_config()
+        leader = self.leadership.hold()
+        active = leader and cfg.scheduler_enabled
 
-    if settings.scheduler_collect_on_start:
-        logger.info("Collect on start habilitado -> pipeline inicial")
-        try:
-            run_pipeline()
-        except Exception as e:
-            logger.warning("Pipeline inicial falhou: %s", e)
+        self._apply(
+            "pipeline",
+            (cfg.scheduler_interval_minutes,) if active else None,
+            scheduled_pipeline,
+            lambda: IntervalTrigger(minutes=cfg.scheduler_interval_minutes),
+        )
+        hour, minute = map(int, cfg.digest_time.split(":"))
+        self._apply(
+            "digest",
+            (hour, minute, cfg.display_timezone) if active and cfg.digest_enabled else None,
+            run_digest,
+            lambda: CronTrigger(hour=hour, minute=minute, timezone=cfg.display_timezone),
+        )
+        if active and not self._started_once:
+            self._started_once = True
+            if cfg.scheduler_collect_on_start:
+                self.scheduler.add_job(scheduled_pipeline, DateTrigger(), id="initial")
 
+    def _apply(self, job_id: str, signature: tuple | None, func, make_trigger) -> None:
+        if self._applied.get(job_id) == signature:
+            return
+        if signature is None:
+            self.scheduler.remove_job(job_id)
+            del self._applied[job_id]
+            logger.info("Scheduler: %s desativado", job_id)
+            return
+        self.scheduler.add_job(
+            func,
+            make_trigger(),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
+        )
+        self._applied[job_id] = signature
+        logger.info("Scheduler: %s agendado %s", job_id, signature)
+
+    def describe(self) -> dict:
+        """Estado real neste processo, para a API."""
+        jobs = {j.id: j.next_run_time for j in self.scheduler.get_jobs() if j.id != "sync"}
+        return {
+            "leader": self.leadership.is_held,
+            "next_pipeline": jobs.get("pipeline"),
+            "next_digest": jobs.get("digest"),
+        }
+
+
+def start_scheduler(block: bool = True) -> SchedulerManager:
+    manager = SchedulerManager()
+    stop = threading.Event()
     if block:
-        logger.info("Scheduler em modo blocking, Ctrl+C para sair")
-
-        # Graceful shutdown
-        def _handle(sig, frame):
-            logger.info("Scheduler stopping...")
-            scheduler.shutdown(wait=False)
-
-        signal.signal(signal.SIGINT, _handle)
-        signal.signal(signal.SIGTERM, _handle)
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            scheduler.shutdown(wait=False)
-            logger.info("Scheduler parado")
-
-    return scheduler
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    manager.start()
+    if block:
+        stop.wait()
+        logger.info("Scheduler parando")
+        manager.shutdown()
+    return manager
 
 
 if __name__ == "__main__":

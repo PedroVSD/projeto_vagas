@@ -7,7 +7,7 @@ import smtplib
 from email.message import EmailMessage
 from typing import Any
 
-from app.core.config import get_settings
+from app.core.runtime_config import get_config
 from app.notifications.base import NotificationProvider
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,8 @@ class EmailProvider(NotificationProvider):
         smtp_from: str | None = None,
         smtp_to: str | None = None,
     ):
-        s = get_settings()
+        s = get_config()
+        self.enabled = s.email_enabled
         self.smtp_host = smtp_host or s.smtp_host
         self.smtp_port = smtp_port or s.smtp_port
         self.smtp_username = smtp_username or s.smtp_username
@@ -34,7 +35,7 @@ class EmailProvider(NotificationProvider):
         self.smtp_to = smtp_to or s.smtp_to
 
     def is_enabled(self) -> bool:
-        return bool(self.smtp_host and self.smtp_to and self.smtp_from)
+        return bool(self.enabled and self.smtp_host and self.smtp_to and self.smtp_from)
 
     def send(self, payload: dict[str, Any]) -> bool:
         if not self.is_enabled():
@@ -52,14 +53,15 @@ class EmailProvider(NotificationProvider):
         msg.set_content(body)
 
         try:
-            # usa STARTTLS se porta 587
-            with smtplib.SMTP(self.smtp_host, self.smtp_port or 587, timeout=10) as server:
+            # 465 = TLS direto; 587 = STARTTLS
+            smtp_class = smtplib.SMTP_SSL if self.smtp_port == 465 else smtplib.SMTP
+            with smtp_class(self.smtp_host, self.smtp_port or 587, timeout=10) as server:
                 if self.smtp_port in (587, 2587):
                     server.starttls()
                 if self.smtp_username and self.smtp_password:
                     server.login(self.smtp_username, self.smtp_password)
                 server.send_message(msg)
-            logger.info("Email enviado para %s", self.smtp_to)
+            logger.info("Email enviado")
             return True
         except Exception as e:
             logger.warning("Email send falhou: %s", e)

@@ -25,6 +25,10 @@ class JobResponse(JobBase):
     fingerprint: str
     company_id: int | None
     source_id: int | None
+    company_name: str | None = None
+    source_name: str | None = None
+    final_score: int | None = None
+    classification: str | None = None
     first_seen_at: datetime
     last_seen_at: datetime
     updated_at: datetime

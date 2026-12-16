@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
+from app.core.runtime_config import get_config
+
 
 def format_job_message(job: dict, score: dict | None = None) -> tuple[str, str]:
     """Retorna (subject, body) para email/telegram.
@@ -13,6 +15,10 @@ def format_job_message(job: dict, score: dict | None = None) -> tuple[str, str]:
           technologies, url, description, first_seen_at}
     score: {final_score, classification, breakdown}
     """
+    # mensagem pronta (ex.: digest)
+    if job.get("body"):
+        return job.get("subject") or "Job Finder", job["body"]
+
     title = job.get("title") or "Vaga"
     company = job.get("company") or job.get("company_name") or "Empresa"
     url = job.get("url") or ""
@@ -40,7 +46,7 @@ def format_job_message(job: dict, score: dict | None = None) -> tuple[str, str]:
         gaps = list(score["penalties"].keys())
     if not gaps:
         # inferir gaps: tecnologias populares não presentes
-        popular = ["AWS", "Docker", "Kubernetes", "Python", "python", "fastapi", "FastAPI"]
+        popular = ["AWS", "Docker", "Kubernetes", "Python", "FastAPI"]
         gaps = [p for p in popular if p not in (techs or [])][:2]
 
     subject = (
@@ -51,7 +57,7 @@ def format_job_message(job: dict, score: dict | None = None) -> tuple[str, str]:
 
     # Data encontrada - formato brasileiro configurável via YAML/env
     raw_date = job.get("first_seen_at") or job.get("created_at")
-    date_str = _format_br_date(raw_date)
+    date_str = format_br_date(raw_date)
 
     # LLM analysis se disponível (score["llm"] ou tech_breakdown["llm"])
     llm = None
@@ -100,7 +106,7 @@ Data encontrada: {date_str}
     return subject, body
 
 
-def _format_br_date(value) -> str:
+def format_br_date(value) -> str:
     """Converte data p/ padrão brasileiro usando config YAML/env. Já formatada passa direto."""
     if not value:
         return "hoje"
@@ -119,28 +125,5 @@ def _format_br_date(value) -> str:
         return str(value)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    try:
-        from pathlib import Path
-
-        import yaml
-
-        from app.core.config import get_settings
-
-        settings = get_settings()
-        tz_name = settings.display_timezone
-        fmt = settings.display_date_format
-        p = Path("config/search_queries.yaml")
-        if p.exists():
-            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-            disp = data.get("display") or {}
-            tz_name = disp.get("timezone") or tz_name
-            fmt = disp.get("date_format") or fmt
-    except Exception:
-        tz_name = "America/Sao_Paulo"
-        fmt = "%d/%m/%Y às %H:%M"
-    try:
-        tz = ZoneInfo(tz_name)
-        dt_br = dt.astimezone(tz)
-        return dt_br.strftime(fmt)
-    except Exception:
-        return dt.strftime("%d/%m/%Y às %H:%M")
+    cfg = get_config()
+    return dt.astimezone(ZoneInfo(cfg.display_timezone)).strftime(cfg.display_date_format)

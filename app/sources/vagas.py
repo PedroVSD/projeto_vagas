@@ -27,6 +27,7 @@ from app.services.normalization import (
     extract_technologies,
     normalize_text,
 )
+from app.services.query_service import pick_queries
 from app.sources.base import JobSource, NormalizedJob, RawJob
 
 logger = logging.getLogger(__name__)
@@ -59,38 +60,7 @@ class VagasSource(JobSource):
         self.max_queries = max_queries
 
     def _get_queries(self) -> list[str]:
-        try:
-            from app.services.query_service import get_all_queries
-
-            qs = get_all_queries()
-            # seleciona queries mais aderentes ao perfil Júnior/Pleno + python/dados/Golang
-            preferred = []
-            for q in qs:
-                txt = q.get("query", "")
-                low = txt.lower()
-                if any(
-                    k in low
-                    for k in [
-                        "junior",
-                        "pleno",
-                        "golang",
-                        "go developer",
-                        "go engineer",
-                        "python",
-                        "data engineer",
-                        "data scientist",
-                        "desenvolvedor",
-                    ]
-                ):
-                    preferred.append(txt)
-            return (preferred or [q["query"] for q in qs])[: self.max_queries]
-        except Exception:
-            return [
-                "junior python",
-                "pleno data engineer",
-                "junior golang",
-                "pleno backend",
-            ][: self.max_queries]
+        return pick_queries(self.max_queries)
 
     def fetch_jobs(self) -> list[RawJob]:
         queries = self._get_queries()

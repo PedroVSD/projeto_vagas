@@ -1,4 +1,13 @@
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_lock():
+    with patch("app.workers.runner.pipeline_lock", nullcontext):
+        yield
 
 
 def test_run_pipeline_mocked():

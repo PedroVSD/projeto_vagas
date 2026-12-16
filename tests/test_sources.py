@@ -122,3 +122,10 @@ def test_remoteok_normalize_junior_golang():
     assert norm.seniority == "junior"
     assert norm.modality == "remoto"
     assert "Go" in (norm.technologies or [])
+
+
+def test_remoteok_repairs_broken_encoding():
+    from app.sources.remoteok import _fix_encoding
+
+    assert _fix_encoding("don\u00e2\u0080\u0099t") == "don\u2019t"
+    assert _fix_encoding("São Paulo, função") == "São Paulo, função"

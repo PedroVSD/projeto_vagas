@@ -2,28 +2,27 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
-from app.core.config import get_settings
+from app.core.runtime_config import get_config
 from app.workers.runner import run_digest, run_pipeline
 
 router = APIRouter(prefix="/worker", tags=["worker"])
 
 
 @router.get("/status", summary="Status do scheduler")
-def status():
-    s = get_settings()
+def status(request: Request):
+    s = get_config()
+    manager = getattr(request.app.state, "scheduler", None)
     return {
         "scheduler_enabled": s.scheduler_enabled,
         "interval_minutes": s.scheduler_interval_minutes,
         "digest_enabled": s.digest_enabled,
         "digest_time": s.digest_time,
         "collect_on_start": s.scheduler_collect_on_start,
-        "mode": "APScheduler (monólito modular) - Fase 5",
-        "note": (
-            "Worker roda via docker compose --profile worker up "
-            "ou scheduler local via python -m app.workers.scheduler"
-        ),
+        "timezone": s.display_timezone,
+        # estado real deste processo; se não for o líder, outro worker está agendando
+        "process": manager.describe() if manager else None,
     }
 
 

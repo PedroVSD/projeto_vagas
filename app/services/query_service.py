@@ -1,4 +1,4 @@
-"""Fase 3 - Queries configuráveis: loader YAML + DB sync."""
+"""Queries de busca: definidas no painel ou, sem isso, em config/search_queries.yaml."""
 
 from __future__ import annotations
 
@@ -6,9 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml  # type: ignore
-from sqlalchemy.orm import Session
 
-from app.models.search_query import SearchQuery
+from app.core.runtime_config import get_config
 
 
 def load_queries_from_yaml(
@@ -43,18 +42,32 @@ def get_queries_by_family(
     return [q for q in get_all_queries(path) if q.get("family") == family]
 
 
-def sync_queries_to_db(db: Session, path: str | Path = "config/search_queries.yaml") -> int:
-    """Sincroniza YAML -> DB (idempotente, cria se não existir)."""
-    queries = get_all_queries(path)
-    count = 0
-    for q in queries:
-        text = q.get("query")
-        family = q.get("family")
-        if not text:
-            continue
-        exists = db.query(SearchQuery).filter(SearchQuery.query_text == text).first()
-        if not exists:
-            db.add(SearchQuery(query_text=text, family=family, enabled=True))
-            count += 1
-    db.commit()
-    return count
+def get_configured_queries() -> list[dict[str, Any]]:
+    """Queries em vigor no formato {query, family, kind, enabled}, inclusive desativadas."""
+    configured = get_config().search_queries
+    if configured is not None:
+        return [q.model_dump() for q in configured]
+    data = load_queries_from_yaml()
+    return [
+        {"query": q["query"], "family": q.get("family") or "geral", "kind": kind, "enabled": True}
+        for kind in ("simple", "boolean")
+        for q in data[kind]
+        if q.get("query")
+    ]
+
+
+def pick_queries(limit: int, include_boolean: bool = False) -> list[str]:
+    """Escolhe até `limit` queries ativas, alternando famílias para cobrir todas as áreas."""
+    by_family: dict[str, list[str]] = {}
+    for q in get_configured_queries():
+        if q["enabled"] and (include_boolean or q["kind"] == "simple"):
+            by_family.setdefault(q["family"], []).append(q["query"])
+    picked: list[str] = []
+    while by_family and len(picked) < limit:
+        for family in list(by_family):
+            picked.append(by_family[family].pop(0))
+            if not by_family[family]:
+                del by_family[family]
+            if len(picked) >= limit:
+                break
+    return picked

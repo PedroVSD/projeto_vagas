@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
-from app.core.config import get_settings
+from app.core.runtime_config import get_config
 from app.models.job import Job
 
 router = APIRouter(prefix="/scoring", tags=["scoring"])
@@ -16,7 +18,7 @@ router = APIRouter(prefix="/scoring", tags=["scoring"])
 def llm_status():
     from app.scoring.llm import get_llm_provider
 
-    s = get_settings()
+    s = get_config()
     p = get_llm_provider()
     return {
         "llm_enabled": s.llm_enabled,
@@ -58,7 +60,7 @@ def recompute(job_id: int, db: Session = Depends(get_db)):
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    score = score_and_persist(db, job)
+    score = score_and_persist(db, job, force_llm=True)
     db.commit()
     return {
         "job_id": job.id,
@@ -69,9 +71,9 @@ def recompute(job_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/recompute-all", summary="Recomputa scores de vagas sem score")
-def recompute_all(db: Session = Depends(get_db)):
-    from app.services.score_service import score_all_unscored
+@router.post("/recompute-all", summary="Recomputa scores em lote, sem chamar o LLM")
+def recompute_all(scope: Literal["unscored", "all"] = "unscored", db: Session = Depends(get_db)):
+    """`all` reaplica os pesos atuais a todo o banco, mantendo análises LLM já salvas."""
+    from app.services.score_service import score_all
 
-    count = score_all_unscored(db)
-    return {"recomputed": count}
+    return {"recomputed": score_all(db, only_unscored=scope == "unscored")}

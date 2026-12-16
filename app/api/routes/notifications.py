@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.models.notification import Notification
+from app.notifications.email import EmailProvider
 from app.notifications.service import build_digest, get_enabled_providers
+from app.notifications.telegram import TelegramProvider
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
 
 @router.get("", summary="Lista notificações")
 def list_notifications(
-    limit: int = 20,
-    offset: int = 0,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
     q = db.query(Notification).order_by(Notification.created_at.desc())
@@ -44,7 +46,7 @@ def digest_preview(db: Session = Depends(get_db)):
 
 
 @router.post("/test", summary="Envio de teste (mockado se sem credenciais)")
-def test_notification(payload: dict | None = None, db: Session = Depends(get_db)):
+def test_notification(payload: dict | None = None):
     providers = get_enabled_providers()
     if not providers:
         return {
@@ -81,10 +83,7 @@ def test_notification(payload: dict | None = None, db: Session = Depends(get_db)
 
 @router.get("/providers", summary="Lista providers e status")
 def list_providers():
-    from app.core.config import get_settings
-
-    s = get_settings()
     return {
-        "telegram": {"enabled": bool(s.telegram_bot_token and s.telegram_chat_id)},
-        "email": {"enabled": bool(s.smtp_host and s.smtp_to)},
+        "telegram": {"enabled": TelegramProvider().is_enabled()},
+        "email": {"enabled": EmailProvider().is_enabled()},
     }

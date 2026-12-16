@@ -23,6 +23,7 @@ from app.services.normalization import (
     extract_technologies,
     normalize_text,
 )
+from app.services.query_service import pick_queries
 from app.sources.base import JobSource, NormalizedJob, RawJob
 
 logger = logging.getLogger(__name__)
@@ -48,37 +49,7 @@ class ProgramathorSource(JobSource):
         self.max_queries = max_queries
 
     def _get_queries(self) -> list[str]:
-        try:
-            from app.services.query_service import get_all_queries
-
-            qs = get_all_queries()
-            preferred: list[str] = []
-            for q in qs:
-                txt = q.get("query", "")
-                low = txt.lower()
-                if any(
-                    k in low
-                    for k in [
-                        "python",
-                        "data engineer",
-                        "data scientist",
-                        "junior",
-                        "pleno",
-                        "golang",
-                        "go developer",
-                        "backend",
-                        "mlops",
-                    ]
-                ):
-                    preferred.append(txt)
-            return (preferred or [q["query"] for q in qs])[: self.max_queries]
-        except Exception:
-            return [
-                "python junior",
-                "pleno data engineer",
-                "golang junior",
-                "backend pleno",
-            ][: self.max_queries]
+        return pick_queries(self.max_queries)
 
     def fetch_jobs(self) -> list[RawJob]:
         queries = self._get_queries()
@@ -115,7 +86,9 @@ class ProgramathorSource(JobSource):
         if not html or ("vaga" not in html.lower() and "job" not in html.lower()):
             # tenta home + filtro
             try:
-                with httpx.Client(timeout=self.timeout, follow_redirects=True, headers=HEADERS) as c:
+                with httpx.Client(
+                    timeout=self.timeout, follow_redirects=True, headers=HEADERS
+                ) as c:
                     r = c.get(f"{BASE_URL}/jobs", params={"search": query})
                     if r.status_code not in (403, 404):
                         r.raise_for_status()
@@ -130,7 +103,14 @@ class ProgramathorSource(JobSource):
         soup = BeautifulSoup(html, "lxml")
         links = soup.select('a[href*="/jobs/"], a[href*="/job/"], a[href*="/vaga"]')
         if not links:
-            links = [a for a in soup.select("a[href]") if any(k in a.get_text().lower() for k in ["python", "junior", "estágio", "dados", "data"])]
+            links = [
+                a
+                for a in soup.select("a[href]")
+                if any(
+                    k in a.get_text().lower()
+                    for k in ["python", "junior", "estágio", "dados", "data"]
+                )
+            ]
         raws: list[RawJob] = []
         seen: set[str] = set()
         for a in links:
@@ -148,7 +128,11 @@ class ProgramathorSource(JobSource):
                 h = container.select_one("h2, h3, h4, .title, .job-title")
                 if h and len(h.get_text(strip=True)) > 5:
                     title = h.get_text(strip=True)
-            if not title or len(title) < 5 or title.lower() in ("ver vaga", "candidatar-se", "saiba mais"):
+            if (
+                not title
+                or len(title) < 5
+                or title.lower() in ("ver vaga", "candidatar-se", "saiba mais")
+            ):
                 continue
             company = "Programathor"
             location = "Brasil"
@@ -164,7 +148,18 @@ class ProgramathorSource(JobSource):
                             break
                 for p in parts:
                     low = p.lower()
-                    if any(k in low for k in ["remoto", "presencial", "híbrido", "hibrido", "são paulo", "rio de janeiro", "brasil"]):
+                    if any(
+                        k in low
+                        for k in [
+                            "remoto",
+                            "presencial",
+                            "híbrido",
+                            "hibrido",
+                            "são paulo",
+                            "rio de janeiro",
+                            "brasil",
+                        ]
+                    ):
                         location = p
                         break
                 desc = txt[:2500]

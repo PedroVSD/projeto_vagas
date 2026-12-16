@@ -2,11 +2,15 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.deps import require_access
+from app.api.routes.config import router as config_router
 from app.api.routes.health import router as health_router
 from app.api.routes.jobs import router as jobs_router
 from app.api.routes.notifications import router as notifications_router
@@ -15,35 +19,28 @@ from app.api.routes.scoring import router as scoring_router
 from app.api.routes.sources import router as sources_router
 from app.api.routes.worker import router as worker_router
 from app.core.config import get_settings
+from app.core.locks import PipelineBusyError
 from app.core.logging import setup_logging
+from app.sources.custom import SourceError
 
 setup_logging()
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
-# Fase 5 - Scheduler opcional dentro da API (monólito modular, sem precisar profile worker)
-# Se SCHEDULER_ENABLED=true, inicia APScheduler em background no lifespan da API.
-_scheduler = None
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _scheduler
-    if settings.scheduler_enabled:
-        try:
-            from app.workers.scheduler import start_scheduler
+    # sempre sobe: ligar/desligar a agenda é decidido pela configuração, em tempo real
+    try:
+        from app.workers.scheduler import start_scheduler
 
-            _scheduler = start_scheduler(block=False)
-            logger.info("Scheduler iniciado no lifespan da API (Fase 5)")
-        except Exception as e:
-            logger.warning("Falha ao iniciar scheduler no lifespan: %s", e)
+        app.state.scheduler = await run_in_threadpool(start_scheduler, False)
+    except Exception as e:
+        app.state.scheduler = None
+        logger.warning("Falha ao iniciar scheduler: %s", e)
     yield
-    if _scheduler is not None:
-        try:
-            _scheduler.shutdown(wait=False)
-            logger.info("Scheduler parado no shutdown da API")
-        except Exception:
-            pass
+    if app.state.scheduler is not None:
+        await run_in_threadpool(app.state.scheduler.shutdown)
 
 
 app = FastAPI(
@@ -53,21 +50,37 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if settings.cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_methods=["*"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
+
+
+@app.exception_handler(PipelineBusyError)
+def pipeline_busy(request: Request, exc: PipelineBusyError):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(SourceError)
+def source_error(request: Request, exc: SourceError):
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
 
 app.include_router(health_router)
-app.include_router(jobs_router)
-app.include_router(sources_router)
-app.include_router(notifications_router)
-app.include_router(worker_router)
-app.include_router(scoring_router)
-app.include_router(observability_router)
+for protected in (
+    jobs_router,
+    sources_router,
+    notifications_router,
+    worker_router,
+    scoring_router,
+    observability_router,
+    config_router,
+):
+    app.include_router(protected, dependencies=[Depends(require_access)])
 
 
 @app.get("/", tags=["root"])

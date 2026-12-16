@@ -1,4 +1,4 @@
-"""Fase 4 - Serviço de notificação: roteia para adapters, persiste Notification."""
+"""Serviço de notificação: envio imediato e digest diário, com histórico no banco."""
 
 from __future__ import annotations
 
@@ -8,24 +8,19 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.runtime_config import get_config
 from app.models.job import Job
+from app.models.job_score import JobScore
 from app.models.notification import Notification
 from app.notifications.email import EmailProvider
+from app.notifications.formatting import format_br_date
 from app.notifications.telegram import TelegramProvider
 
 logger = logging.getLogger(__name__)
 
 
 def get_enabled_providers() -> list:
-    providers = []
-    tg = TelegramProvider()
-    if tg.is_enabled():
-        providers.append(tg)
-    em = EmailProvider()
-    if em.is_enabled():
-        providers.append(em)
-    return providers
+    return [p for p in (TelegramProvider(), EmailProvider()) if p.is_enabled()]
 
 
 def should_notify(
@@ -33,11 +28,12 @@ def should_notify(
     threshold: int | None = None,
     immediate_threshold: int | None = None,
 ) -> tuple[bool, str]:
+    """Decide o canal: 'immediate' vai na hora, 'digest' espera o resumo diário."""
     if not score:
         return False, "sem score"
-    s = get_settings()
-    thr = threshold if threshold is not None else s.score_threshold
-    imm = immediate_threshold if immediate_threshold is not None else s.immediate_threshold
+    cfg = get_config()
+    thr = threshold if threshold is not None else cfg.score_threshold
+    imm = immediate_threshold if immediate_threshold is not None else cfg.immediate_threshold
     final = score.get("final_score", 0)
     if final >= imm:
         return True, "immediate"
@@ -46,131 +42,165 @@ def should_notify(
     return False, "abaixo threshold"
 
 
+def _channel(provider: Any) -> str | None:
+    value = getattr(provider, "chat_id", None) or getattr(provider, "smtp_to", None)
+    return str(value)[:100] if value else None
+
+
+def _notification_for(db: Session, job_id: int, provider: str) -> Notification | None:
+    """Registro existente da vaga no provider; o enviado tem precedência."""
+    query = db.query(Notification).filter(
+        Notification.job_id == job_id, Notification.provider == provider
+    )
+    return query.filter(Notification.status == "sent").first() or query.first()
+
+
 def notify_job(
     db: Session, job: Job, score: dict, providers: list | None = None
 ) -> list[Notification]:
-    """Cria e envia notificações para um job se atingir threshold. Retorna lista criada."""
+    """Envia na hora vagas acima do limiar imediato. As demais ficam para o digest."""
     ok, mode = should_notify(score)
-    if not ok:
-        logger.debug("Job %s score %s não notificado: %s", job.id, score.get("final_score"), mode)
+    if not ok or mode != "immediate":
+        logger.debug("Job %s sem envio imediato: %s", job.id, mode)
         return []
 
     if providers is None:
         providers = get_enabled_providers()
-    if not providers:
-        logger.info("Nenhum provider habilitado, criando notificações pendentes")
-        # ainda cria registro pendente
-        providers = []
 
-    from app.notifications.formatting import _format_br_date
-
-    # job.first_seen_at pode ser datetime (produção) ou string (teste mock)
-    _raw_dt = job.first_seen_at
-    _iso = None
-    try:
-        _iso = _raw_dt.isoformat() if hasattr(_raw_dt, "isoformat") else str(_raw_dt) if _raw_dt else None
-    except Exception:
-        _iso = str(_raw_dt) if _raw_dt else None
-
+    first_seen = job.first_seen_at
+    company = job.company.name if job.company else "Empresa"
     payload = {
         "title": job.title,
-        "company": job.company.name if job.company else "Empresa",
-        "company_name": job.company.name if job.company else "Empresa",
+        "company": company,
+        "company_name": company,
         "url": job.url,
         "location": job.location,
         "modality": job.modality,
         "seniority": job.seniority,
         "technologies": job.technologies,
-        "first_seen_at": _format_br_date(_raw_dt),
-        "first_seen_at_iso": _iso,
+        "first_seen_at": format_br_date(first_seen),
+        "first_seen_at_iso": (
+            first_seen.isoformat() if isinstance(first_seen, datetime) else first_seen
+        ),
         "description": job.description,
         "score": score,
     }
 
     created: list[Notification] = []
-    for p in providers:
-        # evita duplicar envio já feito
-        exists = (
-            db.query(Notification)
-            .filter(
-                Notification.job_id == job.id,
-                Notification.provider == p.name,
-                Notification.status == "sent",
-            )
-            .first()
-        )
-        if exists:
-            logger.debug("Job %s já notificado via %s", job.id, p.name)
+    # sem provider configurado, um único registro pendente marca a vaga no histórico
+    for provider in providers or [None]:
+        name = provider.name if provider else "none"
+        notif = _notification_for(db, job.id, name)
+        if notif is not None and (notif.status == "sent" or provider is None):
             continue
+        if notif is None:
+            notif = Notification(job_id=job.id, provider=name, status="pending")
+            db.add(notif)
+        notif.channel = _channel(provider)
+        notif.payload = payload
+        # grava antes de enviar: o envio pode esperar o throttling
+        db.commit()
 
-        notif = Notification(
-            job_id=job.id,
-            provider=p.name,
-            channel=getattr(p, "chat_id", None) or getattr(p, "smtp_to", None),
-            payload=payload,
-            status="pending",
-        )
-        db.add(notif)
-        db.flush()
-
-        sent = p.send(payload)
-        notif.status = "sent" if sent else "failed"
-        if sent:
-            notif.sent_at = datetime.now(UTC)
-        db.flush()
+        if provider is not None:
+            sent = provider.send(payload)
+            notif.status = "sent" if sent else "failed"
+            notif.sent_at = datetime.now(UTC) if sent else None
+            db.commit()
         created.append(notif)
-
-    # se nenhum provider, cria um registro pending genérico para histórico
-    if not providers:
-        notif = Notification(
-            job_id=job.id,
-            provider="none",
-            channel=None,
-            payload=payload,
-            status="pending",
-        )
-        db.add(notif)
-        db.flush()
-        created.append(notif)
-
-    db.commit()
     return created
 
 
-def build_digest(db: Session, limit: int = 5) -> dict[str, Any]:
-    """Gera digest diário: estatísticas + top 5."""
-    from app.models.job_score import JobScore
+def build_digest(db: Session, limit: int | None = None) -> dict[str, Any]:
+    """Estatísticas gerais + melhores vagas que ainda não foram enviadas."""
+    from app.scoring.filters import is_relevant
 
-    total = db.query(Job).count()
-    # novas nas últimas 24h? simplificado: total
-    # altamente relevantes >=75, relevantes 60-74, descartadas <45
-    highly = db.query(JobScore).filter(JobScore.final_score >= 75).count()
-    relevant = (
-        db.query(JobScore).filter(JobScore.final_score >= 60, JobScore.final_score < 75).count()
-    )
-    discarded = db.query(JobScore).filter(JobScore.final_score < 45).count()
+    cfg = get_config()
+    limit = limit or cfg.digest_limit
+    final = JobScore.final_score
 
-    top = (
+    already_sent = db.query(Notification.job_id).filter(Notification.status == "sent")
+    candidates = (
         db.query(Job, JobScore)
         .join(JobScore, Job.id == JobScore.job_id)
-        .order_by(JobScore.final_score.desc())
-        .limit(limit)
-        .all()
+        .filter(final >= cfg.score_threshold, Job.id.not_in(already_sent))
+        .order_by(final.desc(), Job.first_seen_at.desc())
     )
+    top: list[dict[str, Any]] = []
+    for job, score in candidates.yield_per(100):
+        # vagas antigas podem não atender ao perfil atual
+        if not is_relevant(
+            {
+                "title": job.title,
+                "description": job.description,
+                "modality": job.modality,
+                "seniority": job.seniority,
+                "technologies": job.technologies,
+            }
+        )[0]:
+            continue
+        top.append(
+            {
+                "job_id": job.id,
+                "title": job.title,
+                "company": job.company.name if job.company else "",
+                "score": score.final_score,
+                "classification": score.classification,
+                "url": job.url,
+            }
+        )
+        if len(top) >= limit:
+            break
+
+    def count(*conditions: Any) -> int:
+        return db.query(JobScore).filter(*conditions).count()
 
     return {
-        "total": total,
-        "highly_relevant": highly,
-        "relevant": relevant,
-        "discarded": discarded,
-        "top": [
-            {
-                "title": j.title,
-                "company": j.company.name if j.company else "",
-                "score": s.final_score,
-                "classification": s.classification,
-                "url": j.url,
-            }
-            for j, s in top
-        ],
+        "total": db.query(Job).count(),
+        "highly_relevant": count(final >= cfg.band_very_relevant),
+        "relevant": count(final >= cfg.band_relevant, final < cfg.band_very_relevant),
+        "discarded": count(final < cfg.band_maybe),
+        "top": top,
     }
+
+
+def format_digest(digest: dict[str, Any]) -> tuple[str, str]:
+    """Retorna (assunto, corpo) em texto puro."""
+    lines = [
+        f"{digest['total']} vagas no banco: {digest['highly_relevant']} muito relevantes, "
+        f"{digest['relevant']} relevantes",
+        "",
+    ]
+    if digest["top"]:
+        lines.append("Melhores vagas ainda não enviadas:")
+        for i, j in enumerate(digest["top"], 1):
+            lines += ["", f"{i}. {j['title'][:150]} — {j['company'][:80]} [{j['score']}/100]"]
+            lines.append(j["url"])
+    else:
+        lines.append("Nenhuma vaga nova dentro do perfil desde o último resumo.")
+    return "Resumo diário — Job Finder", "\n".join(lines)
+
+
+def send_digest(db: Session, digest: dict[str, Any], providers: list) -> dict[str, bool]:
+    """Envia o digest e registra as vagas incluídas, para não repeti-las."""
+    subject, body = format_digest(digest)
+    results: dict[str, bool] = {}
+    for provider in providers:
+        try:
+            sent = bool(provider.send({"subject": subject, "body": body}))
+        except Exception as e:
+            logger.warning("Digest falhou em %s: %s", provider.name, type(e).__name__)
+            sent = False
+        results[provider.name] = sent
+        if not sent:
+            continue
+        for item in digest["top"]:
+            notif = _notification_for(db, item["job_id"], provider.name)
+            if notif is None:
+                notif = Notification(job_id=item["job_id"], provider=provider.name)
+                db.add(notif)
+            notif.channel = _channel(provider)
+            notif.payload = {"digest": True, **item}
+            notif.status = "sent"
+            notif.sent_at = datetime.now(UTC)
+        db.commit()
+    return results

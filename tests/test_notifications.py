@@ -30,11 +30,9 @@ def test_format_job_message():
 
 
 def test_should_notify_thresholds():
-    assert should_notify({"final_score": 95})[0] is True
-    assert should_notify({"final_score": 95})[1] == "immediate"
-    assert should_notify({"final_score": 70})[0] is True
-    assert should_notify({"final_score": 70})[1] == "digest"
-    assert should_notify({"final_score": 30})[0] is False
+    assert should_notify({"final_score": 95}, 60, 90) == (True, "immediate")
+    assert should_notify({"final_score": 70}, 60, 90) == (True, "digest")
+    assert should_notify({"final_score": 30}, 60, 90)[0] is False
 
 
 def test_telegram_disabled_without_config():
@@ -120,7 +118,8 @@ def test_notify_job_creates_notification_mocked_db():
     mock_db = Mock()
     # query chain para exists check -> None (não existe)
     mock_query = Mock()
-    mock_query.filter.return_value.first.return_value = None
+    mock_query.filter.return_value = mock_query
+    mock_query.first.return_value = None
     mock_db.query.return_value = mock_query
     mock_db.flush = Mock()
     mock_db.commit = Mock()
@@ -141,7 +140,7 @@ def test_notify_job_creates_notification_mocked_db():
     mock_job.company = mock_company
 
     score = {
-        "final_score": 85,
+        "final_score": 95,
         "classification": "muito_relevante",
         "area_breakdown": {"area": "data_engineering"},
         "penalties": {},

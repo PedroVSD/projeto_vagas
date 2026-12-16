@@ -7,14 +7,12 @@ Usa endpoint público de vagas para visitantes não logados:
 - Respeita ToS: acessa apenas dados públicos que qualquer visitante vê sem login
   (mesma base usada por Apify/JobsPipe). Public-data hiQ v. LinkedIn.
 - Rate-limited, paginação via `start` (25 por página), respeita robots e backoff.
-- Implementa fetch per query (usa config/search_queries.yaml) mas limita para
-  não sobrecarregar (max_per_query=10, max_queries=5 por execução).
+- Implementa fetch per query e limita a quantidade para não sobrecarregar.
 - Se LinkedIn retornar 999, 429 ou HTML vazio, retorna [] sem derrubar pipeline
   (ingestão isola por fonte em app/services/ingestion.py:172).
 
-Perfil alvo: Estágio/Júnior em MLOps, Engenharia de Software/Dados, Data Science
-  -> filtra por f_E=2,3 (Entry level + Associate) e f_WT=2,3 (Remote + Hybrid),
-     alternando entre os países-alvo (Chile, Argentina, Espanha, Portugal, Polônia, EUA, Canadá).
+Os filtros de experiência (f_E) e modalidade (f_WT) derivam do perfil configurado, e as
+buscas alternam entre as localizações configuradas.
 
 Alternativa futura: trocar por API agregadora (JobsPipe, ReefAPI) via ENV se escalar.
 """
@@ -36,6 +34,7 @@ from app.services.normalization import (
     extract_technologies,
     normalize_text,
 )
+from app.services.query_service import pick_queries
 from app.sources.base import JobSource, NormalizedJob, RawJob
 
 logger = logging.getLogger(__name__)
@@ -50,8 +49,18 @@ DEFAULT_HEADERS = {
 }
 
 # Filtros LinkedIn (guest API)
-# f_E=2 (Entry level), 3 (Associate) -> Júnior/Pleno
-# f_WT=2 (Remote), 3 (Hybrid)
+# f_E: 1 Internship, 2 Entry level, 3 Associate, 4 Mid-Senior
+# f_WT: 1 On-site, 2 Remote, 3 Hybrid
+EXPERIENCE_CODES = {
+    "intern": "1",
+    "trainee": "1",
+    "entry_level": "2",
+    "junior": "2",
+    "pleno": "3",
+    "senior": "4",
+    "staff": "4",
+}
+WORKPLACE_CODES = {"presencial": "1", "remoto": "2", "hibrido": "3"}
 EXPERIENCE_FILTER = "2,3"
 WORKPLACE_FILTER = "2,3"
 DEFAULT_LOCATIONS = [
@@ -77,7 +86,13 @@ class LinkedinSource(JobSource):
         max_queries: int = 7,
         location: str | None = None,
         locations: list[str] | None = None,
+        experience: str = EXPERIENCE_FILTER,
+        workplace: str = WORKPLACE_FILTER,
+        use_boolean: bool = False,
     ):
+        self.experience = experience
+        self.workplace = workplace
+        self.use_boolean = use_boolean
         self.timeout = timeout
         self.max_per_query = max_per_query
         self.max_queries = max_queries
@@ -89,74 +104,7 @@ class LinkedinSource(JobSource):
             self.locations = DEFAULT_LOCATIONS
 
     def _get_queries(self) -> list[str]:
-        try:
-            from app.services.query_service import get_all_queries
-
-            qs = get_all_queries()
-            # prioriza simple (mais específicas) e equilibra por família,
-            # garantindo cobertura de todas as áreas (incluindo Golang).
-            simple = [
-                q
-                for q in qs
-                if "simple" in q.get("family", "")
-                or q.get("family")
-                in {
-                    "mlops",
-                    "software_engineering",
-                    "data_engineering",
-                    "data_science",
-                    "ml_engineering",
-                    "golang",
-                }
-            ]
-            if not simple:
-                simple = qs[: self.max_queries]
-
-            by_family: dict[str, list[str]] = {}
-            for q in simple:
-                by_family.setdefault(q.get("family", "outros"), []).append(q["query"])
-
-            balanced: list[str] = []
-            while len(balanced) < self.max_queries:
-                added = False
-                for items in by_family.values():
-                    if items:
-                        balanced.append(items.pop(0))
-                        added = True
-                        if len(balanced) >= self.max_queries:
-                            break
-                if not added:
-                    break
-
-            # filtra apenas queries com boa aderência Júnior/Pleno + Golang
-            filtered = [
-                q
-                for q in balanced
-                if any(
-                    k in q.lower()
-                    for k in [
-                        "junior",
-                        "pleno",
-                        "golang",
-                        "go engineer",
-                        "go developer",
-                        "python",
-                        "data engineer",
-                        "mlops",
-                    ]
-                )
-            ]
-            return filtered or balanced
-        except Exception:
-            return [
-                "Junior Data Engineer",
-                "Pleno Data Engineer",
-                "Junior Python Developer",
-                "Junior Golang Developer",
-                "Pleno Golang Developer",
-                "Junior Machine Learning Engineer",
-                "Pleno Data Scientist",
-            ][: self.max_queries]
+        return pick_queries(self.max_queries, include_boolean=self.use_boolean)
 
     def fetch_jobs(self) -> list[RawJob]:
         queries = self._get_queries()
@@ -189,8 +137,8 @@ class LinkedinSource(JobSource):
         params = {
             "keywords": query,
             "location": location,
-            "f_E": EXPERIENCE_FILTER,
-            "f_WT": WORKPLACE_FILTER,
+            "f_E": self.experience,
+            "f_WT": self.workplace,
             "trk": "public_jobs_jobs-search-bar_search-submit",
             "start": 0,
         }
@@ -261,9 +209,7 @@ class LinkedinSource(JobSource):
                     ".job-search-card__location, .base-search-card__metadata span"
                 )
                 card_location = (
-                    loc_el.get_text(strip=True)
-                    if loc_el
-                    else (location or self.locations[0])
+                    loc_el.get_text(strip=True) if loc_el else (location or self.locations[0])
                 )
 
                 # tenta buscar descrição resumida embutida

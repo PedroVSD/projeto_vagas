@@ -11,11 +11,7 @@
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-mark">JF</div>
-      <div>
-        <h1>Job Finder</h1>
-        <small>Console operacional</small>
-      </div>
+      <h1>Job Finder</h1>
     </div>
 
     <nav class="nav" aria-label="Navegação principal">
@@ -38,6 +34,10 @@
       </a>
 
       <div class="nav-group">Configuração</div>
+      <a href="#settings" data-view="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+        Configurações
+      </a>
       <a href="#llm" data-view="llm">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>
         Scoring / LLM
@@ -88,7 +88,7 @@
 
         <div class="grid two-col">
           <div class="card">
-            <div class="card-head"><h3>Distribuição por classificação</h3><span class="pill-count" id="dashScoredHint">—</span></div>
+            <div class="card-head"><h3>Vagas por nível de match</h3><span class="pill-count" id="dashScoredHint">—</span></div>
             <div class="card-body" id="dashClassification"><div class="loader"><span class="spinner"></span> carregando</div></div>
           </div>
           <div class="card">
@@ -96,24 +96,22 @@
             <div class="card-body">
               <div class="actions-grid">
                 <button class="btn primary" data-action="run-pipeline" type="button">Rodar pipeline</button>
-                <button class="btn" data-action="ingest-all" type="button">Ingerir todas</button>
+                <button class="btn" data-action="ingest-all" type="button">Coletar fontes</button>
                 <button class="btn" data-action="run-digest" type="button">Executar digest</button>
                 <button class="btn" data-action="recompute-all" type="button">Recomputar scores</button>
               </div>
-              <div class="divider"></div>
-              <div class="status-list" id="dashQuickStatus"></div>
             </div>
           </div>
         </div>
 
         <div class="grid two-col mt">
           <div class="card">
-            <div class="card-head"><h3>Status do sistema</h3><span class="pill-count">health detalhado</span></div>
+            <div class="card-head"><h3>Status do sistema</h3></div>
             <div class="card-body"><div class="status-list" id="dashStatus"><div class="loader"><span class="spinner"></span> carregando</div></div></div>
           </div>
           <div class="card">
             <div class="card-head"><h3>Top recomendações</h3><button class="btn small ghost" data-action="go-jobs" type="button">Ver todas</button></div>
-            <div class="card-body" id="dashTop"><div class="loader"><span class="spinner"></span> carregando</div></div>
+            <div class="card-body flush" id="dashTop"><div class="loader"><span class="spinner"></span> carregando</div></div>
           </div>
         </div>
 
@@ -164,20 +162,32 @@
                 </select>
               </div>
               <div class="field">
-                <label for="jobsThreshold">Threshold</label>
-                <input id="jobsThreshold" type="number" min="0" max="100" value="60" />
+                <label for="jobsMatch">Match</label>
+                <select id="jobsMatch">
+                  <option value="">Todos</option>
+                  <option value="high">Alto</option>
+                  <option value="medium">Médio</option>
+                  <option value="low">Baixo</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="jobsThreshold">Score mínimo</label>
+                <input id="jobsThreshold" type="number" min="0" max="100" placeholder="da configuração" />
               </div>
               <div class="field">
                 <label for="jobsLimit">Limite</label>
                 <input id="jobsLimit" type="number" min="1" max="100" value="20" />
               </div>
-              <div class="field">
-                <label>&nbsp;</label>
+            </div>
+            <div class="row between mt">
+              <div class="row">
                 <button class="btn primary" id="jobsApply" type="button">Aplicar filtros</button>
-              </div>
-              <div class="field">
-                <label>&nbsp;</label>
                 <button class="btn ghost" id="jobsClear" type="button">Limpar</button>
+              </div>
+              <div class="legend" aria-label="Legenda das cores de match">
+                <span><i class="m-high"></i>Match alto</span>
+                <span><i class="m-medium"></i>Match médio</span>
+                <span><i class="m-low"></i>Match baixo</span>
               </div>
             </div>
           </div>
@@ -192,47 +202,80 @@
               <button class="btn small ghost" id="jobsNext" type="button">Próxima</button>
             </div>
           </div>
-          <div class="card-body" id="jobsList"><div class="loader"><span class="spinner"></span> carregando</div></div>
+          <div class="card-body flush" id="jobsList"><div class="loader"><span class="spinner"></span> carregando</div></div>
         </div>
       </section>
 
       <!-- SOURCES -->
       <section class="view" id="view-sources">
+        <div class="card" id="addSourceCard" hidden>
+          <div class="card-head"><h3>Adicionar fonte</h3><button class="btn small ghost" id="addSourceClose" type="button">Fechar</button></div>
+          <form class="card-body add-source" id="addSourceForm">
+            <div class="field">
+              <label for="srcName">Nome</label>
+              <input id="srcName" required maxlength="80" placeholder="Ex.: Vagas do GitLab" />
+            </div>
+            <div class="field">
+              <label for="srcUrl">Endereço</label>
+              <input id="srcUrl" type="url" required placeholder="https://job-boards.greenhouse.io/gitlab" aria-describedby="srcHint" />
+            </div>
+            <div class="full small muted" id="srcHint">
+              Funciona com a página de vagas de empresas no Greenhouse, Lever ou Ashby, com feeds RSS e com APIs JSON. O formato é reconhecido sozinho. Páginas comuns, sem feed, não podem ser lidas.
+            </div>
+            <details class="full">
+              <summary>Campos da API JSON (só se o reconhecimento automático falhar)</summary>
+              <div class="form-grid cols-3 mt">
+                <div class="field"><label for="srcF-items">Lista de vagas</label><input id="srcF-items" data-src-field="items" placeholder="data.jobs" /></div>
+                <div class="field"><label for="srcF-title">Título</label><input id="srcF-title" data-src-field="title" placeholder="title" /></div>
+                <div class="field"><label for="srcF-url">Link</label><input id="srcF-url" data-src-field="url" placeholder="url" /></div>
+                <div class="field"><label for="srcF-company">Empresa</label><input id="srcF-company" data-src-field="company" placeholder="company.name" /></div>
+                <div class="field"><label for="srcF-location">Local</label><input id="srcF-location" data-src-field="location" placeholder="location" /></div>
+                <div class="field"><label for="srcF-description">Descrição</label><input id="srcF-description" data-src-field="description" placeholder="description" /></div>
+              </div>
+            </details>
+            <div class="full row">
+              <button class="btn primary" type="submit" id="addSourceSave">Adicionar fonte</button>
+              <button class="btn" type="button" id="addSourceTest">Testar antes</button>
+            </div>
+            <div class="full" id="addSourceResult" aria-live="polite"></div>
+          </form>
+        </div>
+
         <div class="grid two-col">
           <div class="card">
-            <div class="card-head"><h3>Fontes de coleta</h3><span class="pill-count" id="sourcesCount">—</span></div>
-            <div class="card-body" id="sourcesList"><div class="loader"><span class="spinner"></span> carregando</div></div>
-            <div class="card-body" style="border-top:1px solid var(--border-soft)">
+            <div class="card-head"><div><h3>Fontes de coleta</h3><span class="pill-count" id="sourcesCount">—</span></div><button class="btn primary" id="addSourceOpen" type="button">Adicionar fonte</button></div>
+            <div id="sourcesList"><div class="loader"><span class="spinner"></span> carregando</div></div>
+            <div class="card-body">
               <div class="row between">
-                <span class="small muted">Selecione fontes para ingerir apenas elas, ou execute todas.</span>
+                <span class="small muted">“Coletar ativas” usa as que estão na coleta automática.</span>
                 <div class="row">
-                  <button class="btn" data-action="ingest-selected" type="button">Ingerir selecionadas</button>
-                  <button class="btn primary" data-action="ingest-all" type="button">Ingerir todas</button>
+                  <button class="btn" data-action="ingest-selected" type="button">Coletar selecionadas</button>
+                  <button class="btn" data-action="ingest-all" type="button">Coletar ativas</button>
                 </div>
               </div>
             </div>
           </div>
           <div class="card">
-            <div class="card-head"><h3>Preview de fonte</h3><span class="pill-count">sem persistir</span></div>
+            <div class="card-head"><h3>Prévia de uma fonte</h3></div>
             <div class="card-body">
               <div class="field">
                 <label for="previewSource">Fonte</label>
                 <select id="previewSource"></select>
               </div>
               <div class="row mt">
-                <button class="btn primary" id="previewBtn" type="button">Gerar preview</button>
+                <button class="btn primary" id="previewBtn" type="button">Ver prévia</button>
               </div>
               <div class="divider"></div>
-              <div id="previewResult" class="small muted">Execute o preview de uma fonte para ver normalização e scoring.</div>
+              <div id="previewResult" class="small muted">Mostra 5 vagas com a nota que teriam, sem gravar nada.</div>
             </div>
           </div>
         </div>
 
         <div class="card mt">
           <div class="card-head">
-            <h3>Queries configuradas</h3>
+            <h3>Buscas configuradas</h3>
             <div class="row">
-              <input id="queryFilter" class="small" placeholder="Filtrar query ou família" style="width:240px" />
+              <input id="queryFilter" class="filter-input" aria-label="Filtrar buscas" placeholder="Filtrar busca ou área" />
               <span class="pill-count" id="queriesCount">—</span>
             </div>
           </div>
@@ -256,7 +299,7 @@
         </div>
 
         <div class="card mt">
-          <div class="card-head"><h3>Envio de teste</h3><span class="pill-count">POST /notifications/test</span></div>
+          <div class="card-head"><h3>Envio de teste</h3></div>
           <div class="card-body">
             <div class="field">
               <label for="notifPayload">Payload JSON (opcional)</label>
@@ -286,7 +329,7 @@
       <section class="view" id="view-llm">
         <div class="grid two-col">
           <div class="card">
-            <div class="card-head"><h3>Status do LLM</h3><span class="pill-count">GET /scoring/llm/status</span></div>
+            <div class="card-head"><h3>Status do LLM</h3></div>
             <div class="card-body"><div class="status-list" id="llmStatus"><div class="loader"><span class="spinner"></span> carregando</div></div></div>
           </div>
           <div class="card">
@@ -301,13 +344,13 @@
                 <button class="btn" data-action="recompute-all" type="button">Recomputar pendentes</button>
               </div>
               <div class="divider"></div>
-              <div class="small muted">A classificação LLM é opcional e só roda para vagas acima do threshold.</div>
+              <div class="small muted">“Recomputar vaga” chama o LLM de novo. “Recomputar pendentes” pontua só vagas sem score, sem usar o LLM.</div>
             </div>
           </div>
         </div>
 
         <div class="card mt">
-          <div class="card-head"><h3>Classificar vaga com LLM</h3><span class="pill-count">POST /scoring/llm/classify</span></div>
+          <div class="card-head"><h3>Classificar vaga com LLM</h3></div>
           <div class="card-body">
             <div class="form-grid cols-3">
               <div class="field"><label for="llmTitle">Título</label><input id="llmTitle" placeholder="Pleno Data Engineer" /></div>
@@ -337,7 +380,7 @@
       <section class="view" id="view-worker">
         <div class="grid two-col">
           <div class="card">
-            <div class="card-head"><h3>Status do worker</h3><span class="pill-count">GET /worker/status</span></div>
+            <div class="card-head"><h3>Status do worker</h3></div>
             <div class="card-body"><div class="status-list" id="workerStatus"><div class="loader"><span class="spinner"></span> carregando</div></div></div>
           </div>
           <div class="card">
@@ -346,7 +389,7 @@
               <div class="actions-grid">
                 <button class="btn primary" data-action="run-pipeline" type="button">Rodar pipeline</button>
                 <button class="btn" data-action="run-digest" type="button">Executar digest</button>
-                <button class="btn" data-action="ingest-all" type="button">Ingerir fontes</button>
+                <button class="btn" data-action="ingest-all" type="button">Coletar fontes</button>
                 <button class="btn" data-action="recompute-all" type="button">Recomputar scores</button>
               </div>
               <div class="divider"></div>
@@ -360,6 +403,21 @@
         </div>
       </section>
 
+      <!-- SETTINGS -->
+      <section class="view" id="view-settings">
+        <div class="settings">
+          <div class="settings-tabs" id="settingsTabs" role="tablist" aria-label="Seções de configuração"></div>
+          <div id="settingsBody"><div class="loader"><span class="spinner"></span> carregando</div></div>
+        </div>
+        <div class="save-bar" id="settingsBar" hidden>
+          <span id="settingsDirty" aria-live="polite"></span>
+          <div class="row">
+            <button class="btn ghost" id="settingsDiscard" type="button">Descartar</button>
+            <button class="btn primary" id="settingsSave" type="button">Salvar alterações</button>
+          </div>
+        </div>
+      </section>
+
       <!-- SYSTEM -->
       <section class="view" id="view-system">
         <div class="grid three-col">
@@ -368,16 +426,16 @@
           <div class="card"><div class="card-head"><h3>Root</h3></div><div class="card-body" id="sysRoot"><div class="loader"><span class="spinner"></span> carregando</div></div></div>
         </div>
         <div class="card mt">
-          <div class="card-head"><h3>Health detalhado</h3><span class="pill-count">GET /health/detailed</span></div>
+          <div class="card-head"><h3>Health detalhado</h3></div>
           <div class="card-body"><div id="sysDetailed"><div class="loader"><span class="spinner"></span> carregando</div></div></div>
         </div>
         <div class="grid two-col mt">
           <div class="card">
-            <div class="card-head"><h3>Observabilidade</h3><span class="pill-count">GET /observability</span></div>
+            <div class="card-head"><h3>Observabilidade</h3></div>
             <div class="card-body"><div id="sysObservability"><div class="loader"><span class="spinner"></span> carregando</div></div></div>
           </div>
           <div class="card">
-            <div class="card-head"><h3>Prometheus</h3><span class="pill-count">GET /metrics</span></div>
+            <div class="card-head"><h3>Prometheus</h3></div>
             <div class="card-body"><pre class="code" id="sysMetrics">carregando...</pre></div>
           </div>
         </div>
@@ -410,6 +468,7 @@
 
 <div class="toast" id="toast"></div>
 
+<script src="/static/settings.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

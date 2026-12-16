@@ -9,8 +9,7 @@ from app.sources.jobicy import JobicySource
 from app.sources.landingjobs import LandingJobsSource
 from app.sources.linkedin import LinkedinSource
 from app.sources.registry import (
-    ALL_SOURCES,
-    DEFAULT_SOURCES,
+    SOURCE_NAMES,
     get_enabled_sources,
     get_source_by_name,
 )
@@ -34,8 +33,7 @@ __all__ = [
     "LandingJobsSource",
     "RemoteOkSource",
     "WeWorkRemotelySource",
-    "ALL_SOURCES",
-    "DEFAULT_SOURCES",
+    "SOURCE_NAMES",
     "get_enabled_sources",
     "get_source_by_name",
 ]

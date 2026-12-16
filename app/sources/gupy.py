@@ -30,6 +30,7 @@ from app.services.normalization import (
     extract_technologies,
     normalize_text,
 )
+from app.services.query_service import pick_queries
 from app.sources.base import JobSource, NormalizedJob, RawJob
 
 logger = logging.getLogger(__name__)
@@ -58,38 +59,7 @@ class GupySource(JobSource):
         self.max_queries = max_queries
 
     def _get_queries(self) -> list[str]:
-        try:
-            from app.services.query_service import get_all_queries
-
-            qs = get_all_queries()
-            preferred = []
-            for q in qs:
-                txt = q.get("query", "")
-                low = txt.lower()
-                if any(
-                    k in low
-                    for k in [
-                        "junior",
-                        "pleno",
-                        "golang",
-                        "go developer",
-                        "go engineer",
-                        "python",
-                        "data engineer",
-                        "data scientist",
-                        "mlops",
-                        "software",
-                    ]
-                ):
-                    preferred.append(txt)
-            return (preferred or [q["query"] for q in qs])[: self.max_queries]
-        except Exception:
-            return [
-                "junior python",
-                "pleno data engineer",
-                "junior golang",
-                "pleno backend",
-            ][: self.max_queries]
+        return pick_queries(self.max_queries)
 
     def fetch_jobs(self) -> list[RawJob]:
         queries = self._get_queries()
@@ -135,7 +105,9 @@ class GupySource(JobSource):
         ]
         for params in params_variants:
             try:
-                with httpx.Client(timeout=self.timeout, follow_redirects=True, headers=HEADERS) as c:
+                with httpx.Client(
+                    timeout=self.timeout, follow_redirects=True, headers=HEADERS
+                ) as c:
                     r = c.get(base, params=params)
                     if r.status_code in (403, 404, 429):
                         continue
@@ -166,7 +138,7 @@ class GupySource(JobSource):
                             j.get("url")
                             or j.get("jobUrl")
                             or j.get("link")
-                            or f"https://portal.gupy.io/jobs/{j.get('id','')}"
+                            or f"https://portal.gupy.io/jobs/{j.get('id', '')}"
                         )
                         desc = j.get("description") or j.get("about") or title
                         loc = j.get("location") or j.get("workplace") or j.get("city") or "Brasil"
@@ -202,7 +174,11 @@ class GupySource(JobSource):
         # Gupy renderiza cards com data-testid ou links /job/
         links = soup.select('a[href*="/job/"], a[href*="/jobs/"], a[data-testid*="job"]')
         if not links:
-            links = [a for a in soup.select("a[href]") if "vaga" in a.get_text().lower() or "estágio" in a.get_text().lower()]
+            links = [
+                a
+                for a in soup.select("a[href]")
+                if "vaga" in a.get_text().lower() or "estágio" in a.get_text().lower()
+            ]
         raws: list[RawJob] = []
         seen: set[str] = set()
         for a in links:
@@ -220,7 +196,11 @@ class GupySource(JobSource):
                 h = container.select_one("h2, h3, h4, p")
                 if h and len(h.get_text(strip=True)) > 6:
                     title = h.get_text(strip=True)
-            if not title or len(title) < 6 or title.lower() in ("candidatar-se", "ver vaga", "saiba mais"):
+            if (
+                not title
+                or len(title) < 6
+                or title.lower() in ("candidatar-se", "ver vaga", "saiba mais")
+            ):
                 continue
             company = "Gupy"
             location = "Brasil"
@@ -234,7 +214,18 @@ class GupySource(JobSource):
                         break
                 for p in parts:
                     low = p.lower()
-                    if any(k in low for k in ["brasil", "remoto", "híbrido", "hibrido", "são paulo", "rio de janeiro", "remota"]):
+                    if any(
+                        k in low
+                        for k in [
+                            "brasil",
+                            "remoto",
+                            "híbrido",
+                            "hibrido",
+                            "são paulo",
+                            "rio de janeiro",
+                            "remota",
+                        ]
+                    ):
                         location = p
                         break
                 desc = txt[:2500]
@@ -262,7 +253,7 @@ class GupySource(JobSource):
         desc = raw.description
         full = f"{title} {desc or ''} {loc or ''}"
         techs = extract_technologies(full)
-        seniority = extract_seniority(title, desc) or "intern"
+        seniority = extract_seniority(title, desc)
         modality = extract_modality(loc, desc) or "hibrido"
         fp = build_fingerprint(company, title, loc, raw.url, desc)
         return NormalizedJob(

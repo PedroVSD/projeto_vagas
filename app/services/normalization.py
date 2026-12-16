@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+from app.core.runtime_config import get_config
+
 # Tecnologias do perfil (§1 spec) - normalizadas para matching case-insensitive
 TECH_KEYWORDS: dict[str, list[str]] = {
     "Python": [r"\bpython\b"],
@@ -128,7 +130,30 @@ def extract_technologies(text: str) -> list[str]:
     for tech, patterns in TECH_KEYWORDS.items():
         if _match(text, patterns):
             found.append(tech)
+    # tecnologias adicionadas pelo painel: busca literal pelo nome
+    for tech in get_config().tech_scores:
+        if tech not in TECH_KEYWORDS and contains_term(text, tech):
+            found.append(tech)
     return found
+
+
+def contains_term(text: str, term: str) -> bool:
+    """Busca `term` como palavra inteira (funciona com C++, .NET etc.)."""
+    return bool(re.search(rf"(?<!\w){re.escape(term.lower())}(?!\w)", text.lower()))
+
+
+_YEARS = r"(?:anos|años|years|yrs)"
+_YEARS_PLUS = re.compile(rf"\b(\d{{1,2}})\s*\+\s*{_YEARS}\b")
+_YEARS_EXPERIENCE = re.compile(
+    rf"\b(\d{{1,2}})\s*{_YEARS}\s+(?:de\s+|of\s+)?(?:[\w-]+\s+){{0,3}}?experi"
+)
+
+
+def required_experience_years(text: str) -> int:
+    """Maior exigência de experiência citada. Ignora "10 anos de mercado" e afins."""
+    low = text.lower()
+    found = [int(n) for rx in (_YEARS_PLUS, _YEARS_EXPERIENCE) for n in rx.findall(low)]
+    return max((n for n in found if n <= 20), default=0)
 
 
 def extract_seniority(title: str, description: str | None = None) -> str | None:

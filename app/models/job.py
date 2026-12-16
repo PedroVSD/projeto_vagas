@@ -64,3 +64,19 @@ class Job(Base):
     notifications: Mapped[list[Notification]] = relationship(
         back_populates="job", cascade="all, delete-orphan"
     )
+
+    @property
+    def company_name(self) -> str | None:
+        return self.company.name if self.company else None
+
+    @property
+    def source_name(self) -> str | None:
+        return self.source.name if self.source else None
+
+    @property
+    def final_score(self) -> int | None:
+        return self.score.final_score if self.score else None
+
+    @property
+    def classification(self) -> str | None:
+        return self.score.classification if self.score else None

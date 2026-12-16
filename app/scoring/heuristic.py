@@ -7,78 +7,33 @@ from __future__ import annotations
 
 import re
 
-# Pesos por senioridade (§6)
-SENIORITY_SCORES: dict[str, int] = {
-    "intern": 0,
-    "junior": 25,
-    "entry_level": 0,
-    "trainee": 0,
-    "pleno": 20,
-    "senior": -50,
-    "staff": -80,
-}
+from app.core.runtime_config import get_config
+from app.services.normalization import contains_term, required_experience_years
 
 # Área (§6) - detecção por keywords no título+descrição
-AREA_KEYWORDS: dict[str, tuple[int, list[str]]] = {
-    "mlops": (25, [r"\bmlops\b", r"\bmachine learning operations\b"]),
-    "ml_engineering": (
-        25,
-        [r"\bmachine learning engineer\b", r"\bml engineer\b", r"\bmlops engineer\b"],
-    ),
-    "data_engineering": (25, [r"\bdata engineer", r"\bdata engineering\b"]),
-    "software_engineering": (20, [r"\bsoftware engineer", r"\bsoftware engineering\b"]),
-    "data_science": (20, [r"\bdata scientist\b", r"\bdata science\b", r"\bcientista de dados\b"]),
-    "ai_engineering": (20, [r"\bai engineer\b", r"\bintelligence engineer\b"]),
-    "golang": (
-        20,
-        [
-            r"\bgolang\b",
-            r"\bgo developer\b",
-            r"\bgo engineer\b",
-            r"\bdesenvolvedor go\b",
-            r"\bdesarrollador go\b",
-            r"\bbackend go\b",
-        ],
-    ),
-    "backend": (15, [r"\bbackend\b"]),
-    "devops_platform": (15, [r"\bdevops\b", r"\bplatform engineer\b", r"\bplatform engineering\b"]),
-    "analytics_engineering": (15, [r"\banalytics engineer\b"]),
-    "data_analyst": (5, [r"\bdata analyst\b", r"\banalista de dados\b"]),
-}
-
-# Modalidade (§6)
-MODALITY_SCORES: dict[str, int] = {
-    "remoto_brasil": 20,
-    "remoto": 20,
-    "hibrido": 10,
-    "presencial": -15,
-}
-
-# Tecnologias (§6) - valores individuais
-TECH_SCORES: dict[str, int] = {
-    "Python": 5,
-    "Go": 5,
-    "Docker": 5,
-    "Kubernetes": 5,
-    "Airflow": 5,
-    "Spark": 5,
-    "Databricks": 5,
-    "MLflow": 5,
-    "Machine Learning": 5,
-    "NLP": 5,
-    "LLM": 5,
-    "MLOps": 5,
-    "Data Engineering": 5,
-    "Cloud": 5,
-    "AWS": 5,
-    "GCP": 5,
-    "FastAPI": 5,
-    "SQL": 5,
-    "Kafka": 5,
-    "CI/CD": 5,
-    "Azure": 5,
-    "PostgreSQL": 5,
-    "Redis": 5,
+AREA_KEYWORDS: dict[str, list[str]] = {
+    "mlops": [r"\bmlops\b", r"\bmachine learning operations\b"],
+    "ml_engineering": [
+        r"\bmachine learning engineer\b",
+        r"\bml engineer\b",
+        r"\bmlops engineer\b",
+    ],
+    "data_engineering": [r"\bdata engineer", r"\bdata engineering\b"],
+    "software_engineering": [r"\bsoftware engineer", r"\bsoftware engineering\b"],
+    "data_science": [r"\bdata scientist\b", r"\bdata science\b", r"\bcientista de dados\b"],
+    "ai_engineering": [r"\bai engineer\b", r"\bintelligence engineer\b"],
+    "golang": [
+        r"\bgolang\b",
+        r"\bgo developer\b",
+        r"\bgo engineer\b",
+        r"\bdesenvolvedor go\b",
+        r"\bdesarrollador go\b",
+        r"\bbackend go\b",
+    ],
+    "backend": [r"\bbackend\b"],
+    "devops_platform": [r"\bdevops\b", r"\bplatform engineer\b", r"\bplatform engineering\b"],
+    "analytics_engineering": [r"\banalytics engineer\b"],
+    "data_analyst": [r"\bdata analyst\b", r"\banalista de dados\b"],
 }
 
 
@@ -90,7 +45,7 @@ def _match_any(text: str, patterns: list[str]) -> bool:
 def score_seniority(seniority: str | None) -> tuple[int, dict]:
     if not seniority:
         return 0, {"seniority": None, "points": 0, "reason": "não informado, confiança reduzida"}
-    pts = SENIORITY_SCORES.get(seniority, 0)
+    pts = get_config().seniority_scores.get(seniority, 0)
     return pts, {"seniority": seniority, "points": pts}
 
 
@@ -98,8 +53,13 @@ def score_area(title: str, description: str | None) -> tuple[int, dict]:
     hay = f"{title} {description or ''}"
     best_area = None
     best_pts = 0
-    for area, (pts, patterns) in AREA_KEYWORDS.items():
-        if _match_any(hay, patterns):
+    for area, pts in get_config().area_scores.items():
+        patterns = AREA_KEYWORDS.get(area)
+        # área criada pelo painel: busca literal pelo nome
+        matched = (
+            _match_any(hay, patterns) if patterns else contains_term(hay, area.replace("_", " "))
+        )
+        if matched:
             if pts > best_pts:
                 best_pts = pts
                 best_area = area
@@ -110,17 +70,19 @@ def score_area(title: str, description: str | None) -> tuple[int, dict]:
 def score_modality(modality: str | None) -> tuple[int, dict]:
     if not modality:
         return 0, {"modality": None, "points": 0}
-    pts = MODALITY_SCORES.get(modality, 0)
+    pts = get_config().modality_scores.get(modality, 0)
     return pts, {"modality": modality, "points": pts}
 
 
-def score_technologies(technologies: list[str] | None, cap: int = 25) -> tuple[int, dict]:
+def score_technologies(technologies: list[str] | None) -> tuple[int, dict]:
+    cfg = get_config()
+    cap = cfg.tech_cap
     if not technologies:
         return 0, {"technologies": [], "points": 0, "cap": cap}
     pts = 0
     breakdown: dict[str, int] = {}
     for t in technologies:
-        v = TECH_SCORES.get(t, 2)  # tech não listada vale 2
+        v = cfg.tech_scores.get(t, cfg.tech_default_points)
         breakdown[t] = v
         pts += v
     capped = min(pts, cap)
@@ -133,60 +95,31 @@ def score_penalties(
     location: str | None,
     modality: str | None,
 ) -> tuple[int, dict]:
+    cfg = get_config()
     hay = f"{title} {description or ''}".lower()
     penalties: dict[str, int] = {}
-    total = 0
 
-    # experiência incompatível com Júnior/Pleno: 8+ anos
-    if re.search(r"\b[8-9]\+?\s*(anos|years|year)\b", hay) or re.search(
-        r"\b10\+?\s*(anos|years)\b", hay
-    ):
-        penalties["experiencia_8_anos"] = -15
-        total -= 15
-
-    # senior explícito já penalizado via seniority,
-    # mas se título contiver senior sem seniority extraído
-    if re.search(r"\bs[eê]nior\b", hay) and "senior" not in hay:
-        pass  # já coberto
-
-    # perfil aceita apenas remoto ou híbrido
+    if required_experience_years(hay) >= cfg.experience_penalty_years:
+        penalties[f"experiencia_{cfg.experience_penalty_years}_anos"] = -cfg.experience_penalty
     if modality == "presencial":
-        penalties["presencial"] = -15
-        total -= 15
+        penalties["presencial"] = -cfg.onsite_penalty
+    if any(contains_term(hay, k) for k in cfg.non_tech_keywords):
+        penalties["nao_tecnica"] = -cfg.non_tech_penalty
 
-    # não técnica: ex: vendas, marketing, rh predominante
-    non_tech_keywords = [
-        r"\bvendas\b",
-        r"\bmarketing\b",
-        r"\brh\b",
-        r"\brecrutamento\b",
-        r"\bvendedor\b",
-    ]
-    if _match_any(hay, non_tech_keywords):
-        # só penaliza se não tiver techs relevantes
-        penalties["nao_tecnica"] = -20
-        total -= 20
-
-    # sem relação software/dados/ml
-    relevant = any(
-        re.search(r"\b(python|sql|docker|ml|data|software|engineer|airflow|spark)\b", hay)
-        for _ in [1]
-    )
-    if not relevant and not penalties:
-        # não penaliza automaticamente, deixa score baixo natural
-        pass
-
+    penalties = {k: v for k, v in penalties.items() if v}
+    total = sum(penalties.values())
     return total, penalties
 
 
 def classify_score(final: int) -> str:
-    if final >= 90:
+    cfg = get_config()
+    if final >= cfg.band_excellent:
         return "excelente"
-    if final >= 75:
+    if final >= cfg.band_very_relevant:
         return "muito_relevante"
-    if final >= 60:
+    if final >= cfg.band_relevant:
         return "relevante"
-    if final >= 45:
+    if final >= cfg.band_maybe:
         return "talvez_relevante"
     return "ignorar"
 
@@ -210,12 +143,12 @@ def score_job(job: dict) -> dict:
     s_tech, b_tech = score_technologies(techs)
     s_pen, b_pen = score_penalties(title, desc, loc, modality)
 
-    # Base 30 como neutro para evitar negativo excessivo.
+    # Base (padrão 30) como neutro para evitar negativo excessivo.
     # Júnior típico: 25+25+20+15=85 -> excelente; sênior: -50-10+25=-35 -> 0 após clamp.
     raw = s_sen + s_area + s_mod + s_tech + s_pen
     # Adiciona base 30: júnior típico 85+30=115 -> cap 100.
     # Sem base seria 85 -> muito_relevante (razoável). Mantemos base 30 e clamp 0-100.
-    base = 30
+    base = get_config().score_base
     final = raw + base
     final = max(0, min(100, final))
 

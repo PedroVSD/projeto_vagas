@@ -175,7 +175,7 @@ class CiaDeTalentosSource(JobSource):
         desc = raw.description
         full = f"{title} {desc or ''} {loc or ''}"
         techs = extract_technologies(full)
-        seniority = extract_seniority(title, desc) or "intern"
+        seniority = extract_seniority(title, desc)
         modality = extract_modality(loc, desc) or "hibrido"
         fp = build_fingerprint(company, title, loc, raw.url, desc)
         return NormalizedJob(

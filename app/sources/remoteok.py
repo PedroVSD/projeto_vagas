@@ -8,6 +8,7 @@ API: https://remoteok.com/api
 from __future__ import annotations
 
 import logging
+import re
 
 import httpx
 
@@ -23,6 +24,21 @@ from app.sources.base import JobSource, NormalizedJob, RawJob
 logger = logging.getLogger(__name__)
 
 API_URL = "https://remoteok.com/api"
+
+
+_MOJIBAKE = re.compile(r"[\u00c2-\u00f4][\u0080-\u00bf]+")
+
+
+def _fix_encoding(text: str | None) -> str | None:
+    """A API entrega parte dos textos com UTF-8 lido como Latin-1 ("donâ\\x80\\x99t")."""
+
+    def repair(m: re.Match[str]) -> str:
+        try:
+            return m[0].encode("latin-1").decode("utf-8")
+        except UnicodeDecodeError:
+            return m[0]
+
+    return _MOJIBAKE.sub(repair, text) if text else text
 
 
 class RemoteOkSource(JobSource):
@@ -60,10 +76,10 @@ class RemoteOkSource(JobSource):
             raws.append(
                 RawJob(
                     external_id=str(j.get("id")),
-                    title=str(j.get("position")),
-                    company_name=str(j.get("company") or "Desconhecida"),
+                    title=_fix_encoding(str(j.get("position"))),
+                    company_name=_fix_encoding(str(j.get("company") or "Desconhecida")),
                     url=str(url),
-                    description=j.get("description"),
+                    description=_fix_encoding(j.get("description")),
                     location=j.get("location") or "Remote",
                     raw_payload=j,
                 )

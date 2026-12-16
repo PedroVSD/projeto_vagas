@@ -15,7 +15,6 @@ Se nenhum board configurado, tenta lista demo pública e retorna [] se vazia.
 from __future__ import annotations
 
 import logging
-import os
 
 import httpx
 
@@ -45,9 +44,6 @@ class GreenhouseSource(JobSource):
     name = "greenhouse"
 
     def __init__(self, boards: list[str] | None = None, timeout: int = 12, max_per_board: int = 10):
-        env_boards = os.getenv("GREENHOUSE_BOARDS", "")
-        if boards is None and env_boards:
-            boards = [b.strip() for b in env_boards.split(",") if b.strip()]
         self.boards = boards or DEFAULT_BOARDS
         self.timeout = timeout
         self.max_per_board = max_per_board
@@ -87,15 +83,40 @@ class GreenhouseSource(JobSource):
             # filtro leve: prioriza junior/intern mas não exclui tudo (scoring fará o resto)
             # aqui apenas limita para não trazer 200 cargos sênior desnecessários
             low = title.lower()
-            if not any(k in low for k in ["junior", "jr", "intern", "estágio", "estagio", "trainee", "entry", "python", "data", "mlops", "software"]):
+            if not any(
+                k in low
+                for k in [
+                    "junior",
+                    "jr",
+                    "intern",
+                    "estágio",
+                    "estagio",
+                    "trainee",
+                    "entry",
+                    "python",
+                    "data",
+                    "mlops",
+                    "software",
+                ]
+            ):
                 # se título não tem nenhum termo relevante, pula para manter quota útil
                 # mas mantém pelo menos 2 por board para não ficar vazio
                 if len(raws) >= 2:
                     continue
             company = j.get("company") or board
             loc_obj = j.get("location") or {}
-            location = loc_obj.get("name") if isinstance(loc_obj, dict) else str(loc_obj) if loc_obj else None
-            absolute_url = j.get("absolute_url") or j.get("url") or f"https://boards.greenhouse.io/{board}/jobs/{j.get('id','')}"
+            location = (
+                loc_obj.get("name")
+                if isinstance(loc_obj, dict)
+                else str(loc_obj)
+                if loc_obj
+                else None
+            )
+            absolute_url = (
+                j.get("absolute_url")
+                or j.get("url")
+                or f"https://boards.greenhouse.io/{board}/jobs/{j.get('id', '')}"
+            )
             desc = j.get("content") or j.get("updated_at") or title
             # greenhouse content é HTML
             if desc and "<" in desc:

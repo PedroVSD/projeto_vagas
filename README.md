@@ -3,7 +3,7 @@
 Serviço de coleta, normalização, deduplicação, scoring e notificação de vagas de emprego. A aplicação expõe uma API REST (FastAPI), uma interface web em `/ui` e um pipeline executável por scheduler ou manualmente.
 
 ```
-[Scheduler] → [Coleta] → [Normalização] → [Deduplicação] → [Filtro Heurístico]
+[Scheduler] → [Coleta] → [Normalização] → [Filtro de perfil] → [Deduplicação]
            → [Score 0-100] → [LLM opcional] → [PostgreSQL] → [Email / Telegram]
 ```
 
@@ -42,11 +42,13 @@ Monólito modular com adapters para fontes de vagas e providers de notificação
 
 1. O scheduler (ou `POST /worker/run`) inicia a execução.
 2. Cada fonte implementa `fetch_jobs()` e `normalize_job()`.
-3. O fingerprint elimina duplicatas e re-notificações.
-4. O filtro heurístico descarta vagas sem aderência.
+3. O filtro de perfil descarta vagas sem aderência antes de gravar.
+4. Duplicatas são reconhecidas por fingerprint, URL ou mesma empresa + título + local em outra fonte.
 5. O score é calculado e persistido em `job_scores`.
-6. Vagas acima do threshold podem passar pelo LLM.
-7. Notificações são enviadas imediatamente ou no digest diário.
+6. Vagas a partir do score mínimo passam pelo LLM uma única vez; o resultado é reaproveitado.
+7. A partir de `IMMEDIATE_THRESHOLD`, a vaga é enviada na hora. Entre `SCORE_THRESHOLD` e ele, vai no digest diário, sem repetição.
+
+Só uma coleta roda por vez, e só um processo (API ou worker) comanda a agenda. O controle usa advisory locks do PostgreSQL.
 
 ---
 
@@ -67,6 +69,7 @@ projeto_vagas/
 │   ├── static/           # interface web
 │   │   ├── index.html
 │   │   ├── styles.css
+│   │   ├── settings.js
 │   │   └── app.js
 │   └── main.py
 ├── config/
@@ -84,6 +87,40 @@ projeto_vagas/
 
 ## Configuração
 
+Quase tudo pode ser alterado em **http://localhost:8000/ui#settings**, sem reiniciar: perfil, buscas, fontes, pesos, LLM, notificações e agenda. Cada campo mostra de onde vem o valor, nesta ordem de prioridade:
+
+**painel > `.env` > `config/search_queries.yaml` > padrão**
+
+As opções do painel ficam na tabela `app_settings`. Tokens e senhas podem ser gravados, mas nunca são devolvidos pela API; no banco, ficam em texto puro, como no `.env`. Banco, logs e acesso à API são configurados só no `.env`.
+
+### Adicionar fontes
+
+Em **Fontes → Adicionar fonte**, cole o endereço e use **Testar antes** para ver as primeiras vagas. O formato é reconhecido sozinho:
+
+- página de vagas de uma empresa no Greenhouse, Lever ou Ashby;
+- feed RSS ou Atom;
+- API JSON (se o reconhecimento falhar, informe os nomes dos campos).
+
+Páginas comuns sem feed não são suportadas, e endereços da rede interna são bloqueados.
+
+### Cores de match
+
+Azul é match alto (nota a partir de 75), amarelo é médio (60 a 74) e vermelho é baixo (menos de 60). Os limites seguem as faixas em **Configurações → Pontuação**.
+
+### Acesso pela rede
+
+Por padrão, API e banco só aceitam conexões da própria máquina. Para abrir a API na rede local:
+
+```env
+API_BIND=0.0.0.0
+API_TOKEN=um-valor-longo-e-aleatorio
+ALLOWED_HOSTS=localhost,127.0.0.1,api,192.168.0.10
+```
+
+Com `API_TOKEN`, a interface pede o token, e as chamadas usam `Authorization: Bearer <token>`.
+
+### Arquivo `.env`
+
 Copie o arquivo de exemplo e ajuste as variáveis:
 
 ```bash
@@ -96,6 +133,7 @@ cp .env.example .env
 |---|---|---|
 | `APP_ENV` | `development` | Ambiente da aplicação |
 | `DATABASE_URL` | `postgresql+psycopg://postgres:postgres@localhost:5432/job_finder` | Conexão PostgreSQL |
+| `API_TOKEN` | — | Exige token de acesso, se definido |
 | `SCORE_THRESHOLD` | `60` | Score mínimo para digest |
 | `IMMEDIATE_THRESHOLD` | `90` | Score mínimo para envio imediato |
 | `LLM_PROVIDER` | `auto` | `ollama`, `openai`, `auto` ou `disabled` |
@@ -109,7 +147,7 @@ cp .env.example .env
 
 ### Queries de busca
 
-As buscas são externalizadas em `config/search_queries.yaml` (seções `simple`, `boolean`, `search_profiles`, `settings` e `throttling`). O arquivo pode ser editado sem alterar código e é carregado pela API e pelas fontes.
+As buscas são externalizadas em `config/search_queries.yaml` (seções `simple`, `boolean`, `search_profiles`, `settings` e `throttling`). O arquivo é o ponto de partida: depois que as buscas são salvas no painel, o painel prevalece.
 
 ---
 
@@ -203,9 +241,10 @@ Views disponíveis:
 
 - **Dashboard:** KPIs, classificação por score, execuções recentes e saúde dos componentes.
 - **Vagas:** recomendadas, listagem paginada com filtros e busca textual.
-- **Fontes:** ingestão individual/em lote, preview com score e queries configuradas.
+- **Fontes:** adicionar, testar, pausar e remover fontes; coleta individual ou em lote.
 - **Notificações:** providers, digest, histórico e envio de teste.
 - **Scoring / LLM:** status do provider, classificação manual e recomputação.
+- **Configurações:** todas as opções do projeto, com validação e restauração por campo.
 - **Worker:** status do scheduler e execução manual do pipeline/digest.
 - **Sistema:** health, observabilidade, métricas e resposta do root.
 
@@ -254,11 +293,15 @@ Cada notificação inclui título, empresa, local, modalidade, senioridade, scor
 
 ```bash
 uv run pytest
-uv run pytest --cov=app --cov-report=term-missing
 uv run ruff check app tests
 ```
 
-Fontes externas são mockadas; os testes não dependem de serviços reais.
+Fontes externas são mockadas, e os testes ignoram o `.env`. Os de integração precisam de um PostgreSQL **descartável**, pois limpam as tabelas; sem ele, são pulados:
+
+```bash
+docker run -d --rm --name jf-test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=jf_test -p 127.0.0.1:55432:5432 postgres:16-alpine
+TEST_DATABASE_URL=postgresql+psycopg://postgres:test@127.0.0.1:55432/jf_test uv run pytest
+```
 
 ---
 

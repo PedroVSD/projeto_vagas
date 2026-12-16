@@ -22,7 +22,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from app.core.config import get_settings
+from app.core.runtime_config import get_config
 
 logger = logging.getLogger(__name__)
 
@@ -30,14 +30,16 @@ logger = logging.getLogger(__name__)
 # Schema de saída validado (spec seção 8)
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = (
-    "Você é um classificador de vagas para um candidato Júnior/Estágio em "
-    "MLOps, Engenharia de Software, Dados e Ciência de Dados. "
-    "Avalie a vaga com rigor e retorne APENAS JSON válido no schema "
-    "especificado, sem markdown, sem explicação extra. "
-    "Seja conservador: só dê overall_match alto se houver forte aderência "
-    "técnica e senioridade compatível."
-)
+
+def system_prompt() -> str:
+    profile = get_config().llm_candidate_profile.strip().rstrip(".")
+    return (
+        f"Você é um classificador de vagas para um candidato {profile}. "
+        "Avalie a vaga com rigor e retorne APENAS JSON válido no schema "
+        "especificado, sem markdown, sem explicação extra. "
+        "Seja conservador: só dê overall_match alto se houver forte aderência "
+        "técnica e senioridade compatível."
+    )
 
 
 def _build_user_prompt(job: dict[str, Any]) -> str:
@@ -53,6 +55,12 @@ def _build_user_prompt(job: dict[str, Any]) -> str:
         '"missing_requirements": [], "matching_skills": ["Python"], '
         '"concerns": []}'
     )
+    requirements = job.get("requirements")
+    requirements_line = (
+        f"- requisitos: {requirements[:2000]}\n"
+        if requirements and requirements != job.get("description")
+        else ""
+    )
     return (
         f"Classifique esta vaga. Retorne JSON com as chaves exatas: {keys}.\n\n"
         f"Vaga:\n"
@@ -62,7 +70,7 @@ def _build_user_prompt(job: dict[str, Any]) -> str:
         f"- modalidade: {job.get('modality')}\n"
         f"- senioridade: {job.get('seniority')}\n"
         f"- descrição: {(job.get('description') or '')[:4000]}\n"
-        f"- requisitos: {job.get('requirements') or job.get('description') or ''[:2000]}\n"
+        f"{requirements_line}"
         f"- tecnologias: {job.get('technologies')}\n"
         f"- URL: {job.get('url')}\n\n"
         f"Responda apenas com JSON. Exemplo:\n{example}\n"
@@ -124,7 +132,7 @@ class OllamaProvider(BaseLLMProvider):
         ollama_payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt()},
                 {"role": "user", "content": prompt},
             ],
             "stream": False,
@@ -134,7 +142,7 @@ class OllamaProvider(BaseLLMProvider):
         openai_payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt()},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.2,
@@ -153,11 +161,9 @@ class OllamaProvider(BaseLLMProvider):
                 (f"{host}/api/chat", ollama_payload),
                 (f"{host}/v1/chat/completions", openai_payload),
             ]
-            # prioriza a URL exata que o usuário configurou
-            if base.endswith("/api/chat"):
-                urls = [(base.replace("http://", "https://") if base.startswith("http://ollama.com") else base, ollama_payload)] + [u for u in urls if u[0] != base]
-            else:
-                urls = [(base.replace("http://", "https://") if base.startswith("http://ollama.com") else base, openai_payload)] + [u for u in urls if u[0] != base]
+            # prioriza o formato da URL que o usuário configurou
+            if base.endswith("/v1/chat/completions"):
+                urls.reverse()
         else:
             urls = [
                 (f"{base}/v1/chat/completions", openai_payload),
@@ -247,7 +253,7 @@ class OpenAIProvider(BaseLLMProvider):
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt()},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.2,
@@ -308,7 +314,7 @@ def get_llm_provider() -> BaseLLMProvider:
     - auto    -> tenta Ollama se responder, senão OpenAI se tiver key
     - disabled -> nunca chama LLM
     """
-    settings = get_settings()
+    settings = get_config()
     provider = settings.llm_provider.lower().strip()
 
     if not settings.llm_enabled or provider == "disabled":
@@ -353,13 +359,14 @@ def get_llm_provider() -> BaseLLMProvider:
             return ollama
         # fallback OpenAI mesmo que Ollama configurado mas offline
         if settings.openai_api_key:
-            # mascarar key no log
-            key_hint = settings.openai_api_key[:7] + "..." if len(settings.openai_api_key) > 7 else "***"
-            logger.info("LLM auto: Ollama offline (%s), usando OpenAI %s key=%s", settings.ollama_base_url, settings.openai_model, key_hint)
+            logger.info("LLM auto: Ollama offline, usando OpenAI %s", settings.openai_model)
             return OpenAIProvider(
                 settings.openai_api_key, settings.openai_model, settings.openai_base_url
             )
-        logger.warning("LLM auto: nenhum provider disponível (Ollama %s offline e OPENAI_API_KEY vazia) -> disabled. Configure LLM_PROVIDER=openai ou OLLAMA_BASE_URL", settings.ollama_base_url)
+        logger.warning(
+            "LLM auto: Ollama (%s) offline e sem chave da OpenAI; LLM desativado",
+            settings.ollama_base_url,
+        )
         return DisabledProvider()
 
     logger.warning("llm_provider desconhecido '%s' -> disabled", provider)

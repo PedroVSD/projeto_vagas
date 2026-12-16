@@ -1,158 +1,139 @@
-"""Fase 3/6 - Serviço de scoring: heuristic + LLM opcional.
+"""Scoring: heurística + LLM opcional.
 
-Fase 6: LLM só para candidatas (heuristic >= threshold), JSON validado,
-não controla pipeline diretamente. Suporta Ollama local/cloud ou OpenAI.
+O LLM só é chamado para vagas candidatas e uma vez por vaga: o resultado fica salvo e é
+reaproveitado quando a vaga reaparece nas coletas seguintes.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.runtime_config import get_config
 from app.models.job import Job
 from app.models.job_score import JobScore
-from app.scoring.heuristic import score_job
+from app.scoring.heuristic import classify_score, score_job
 
 logger = logging.getLogger(__name__)
 
 _last_llm_call: float = 0.0
 
 
-def score_and_persist(db: Session, job: Job) -> JobScore:
-    job_dict = {
-        "title": job.title,
-        "description": job.description,
-        "location": job.location,
-        "modality": job.modality,
-        "seniority": job.seniority,
-        "technologies": job.technologies,
-    }
-    result = score_job(job_dict)
+def _call_llm(job: Job, respect_throttle: bool) -> dict | None:
+    """Classifica com o LLM; None se desligado, em throttling ou com falha."""
+    global _last_llm_call
+    cfg = get_config()
+    if not cfg.llm_enabled:
+        return None
+    if respect_throttle and time.time() - _last_llm_call < cfg.llm_throttle_seconds:
+        logger.info("LLM em throttling: job %s fica para uma próxima coleta", job.id)
+        return None
+    try:
+        from app.scoring.llm import get_llm_provider
 
-    # Fase 6: LLM classificação para candidatas
-    llm_score_val: int | None = None
-    llm_payload: dict | None = None
-    s = get_settings()
-    # só chama LLM se habilitado, heuristic >= threshold e filtros passaram + throttling (yaml throttling.llm_throttle_seconds tem prioridade)
-    threshold = s.score_threshold
-    if s.llm_enabled and result["heuristic_score"] >= threshold:
-        import time
-        from pathlib import Path
+        provider = get_llm_provider()
+        if not provider.is_enabled():
+            return None
+        _last_llm_call = time.time()
+        result = provider.classify(
+            {
+                "title": job.title,
+                "company": job.company.name if job.company else "",
+                "location": job.location,
+                "modality": job.modality,
+                "seniority": job.seniority,
+                "description": job.description,
+                "technologies": job.technologies,
+                "url": job.url,
+            }
+        )
+        return result.model_dump() if result else None
+    except Exception as e:
+        logger.warning("LLM classify falhou job %s: %s", job.id, e)
+        return None
 
-        import yaml
 
-        global _last_llm_call
-        # yaml tem prioridade sobre .env
-        throttle = s.llm_throttle_seconds
-        try:
-            yp = Path("config/search_queries.yaml")
-            if yp.exists():
-                ydata = yaml.safe_load(yp.read_text(encoding="utf-8")) or {}
-                throttle = ydata.get("throttling", {}).get("llm_throttle_seconds", throttle)
-        except Exception:
-            pass
-        now = time.time()
-        if throttle > 0 and now - _last_llm_call < throttle:
-            wait = int(throttle - (now - _last_llm_call))
-            logger.info(
-                "LLM throttling: pulando LLM job %s (yaml %ss, aguardar %ss) - mantém heuristic",
-                job.id,
-                throttle,
-                wait,
-            )
-            # pula LLM mas mantém pipeline rápido - telegram 1min continua
-            llm_payload = None
-        else:
-            _last_llm_call = now
-            try:
-                from app.scoring.llm import get_llm_provider
+def _blend(heuristic: int, llm: dict) -> int:
+    cfg = get_config()
+    if (
+        llm.get("recommendation") == "ignore"
+        and cfg.llm_ignore_keeps_heuristic
+        and heuristic >= cfg.band_very_relevant
+    ):
+        return heuristic
+    weight = cfg.llm_weight / 100
+    final = round(heuristic * (1 - weight) + llm["overall_match"] * weight)
+    return max(0, min(100, final))
 
-                provider = get_llm_provider()
-                if provider.is_enabled():
-                    llm_job = {
-                        "title": job.title,
-                        "company": job.company.name if job.company else "",
-                        "location": job.location,
-                        "modality": job.modality,
-                        "seniority": job.seniority,
-                        "description": job.description,
-                        "requirements": job.description,
-                        "technologies": job.technologies,
-                        "url": job.url,
-                    }
-                    llm_res = provider.classify(llm_job)
-                    if llm_res:
-                        llm_score_val = llm_res.overall_match
-                        llm_payload = llm_res.model_dump()
-                        final = int(round(result["heuristic_score"] * 0.7 + llm_score_val * 0.3))
-                        result["final_score"] = max(0, min(100, final))
-                        if llm_res.recommendation == "ignore" and result["heuristic_score"] >= 75:
-                            result["final_score"] = result["heuristic_score"]
-                            logger.info(
-                                "LLM recommend ignore mas heuristic alto, mantendo %s",
-                                result["final_score"],
-                            )
-                        result["llm"] = llm_payload
-                        logger.info(
-                            "LLM score job %s: heuristic %s -> final %s (llm %s)",
-                            job.id,
-                            result["heuristic_score"],
-                            result["final_score"],
-                            llm_score_val,
-                        )
-                    else:
-                        logger.debug("LLM sem retorno para job %s", job.id)
-            except Exception as e:
-                logger.warning("LLM classify falhou job %s: %s", job.id, e)
 
-    existing = db.query(JobScore).filter(JobScore.job_id == job.id).first()
-    if existing:
-        existing.heuristic_score = result["heuristic_score"]
-        existing.llm_score = llm_score_val
-        existing.final_score = result["final_score"]
-        existing.classification = result["classification"]
-        existing.seniority_breakdown = result["seniority_breakdown"]
-        existing.area_breakdown = result["area_breakdown"]
-        existing.tech_breakdown = result["tech_breakdown"]
-        existing.modality_breakdown = result["modality_breakdown"]
-        existing.penalties = result["penalties"]
-        # armazena llm payload no tech_breakdown para auditoria
-        if llm_payload:
-            existing.tech_breakdown = {**(result["tech_breakdown"] or {}), "llm": llm_payload}
-        db.flush()
-        return existing
+def score_and_persist(
+    db: Session, job: Job, *, force_llm: bool = False, allow_llm: bool = True
+) -> JobScore:
+    """Calcula e grava o score.
 
-    score = JobScore(
-        job_id=job.id,
-        heuristic_score=result["heuristic_score"],
-        llm_score=llm_score_val,
-        final_score=result["final_score"],
-        classification=result["classification"],
-        seniority_breakdown=result["seniority_breakdown"],
-        area_breakdown=result["area_breakdown"],
-        tech_breakdown=(
-            result["tech_breakdown"]
-            if not llm_payload
-            else {**(result["tech_breakdown"] or {}), "llm": llm_payload}
-        ),
-        modality_breakdown=result["modality_breakdown"],
-        penalties=result["penalties"],
+    force_llm: ignora resultado salvo e throttling (ação manual).
+    allow_llm: False evita novas chamadas, mas mantém o resultado já salvo.
+    """
+    result = score_job(
+        {
+            "title": job.title,
+            "description": job.description,
+            "location": job.location,
+            "modality": job.modality,
+            "seniority": job.seniority,
+            "technologies": job.technologies,
+        }
     )
-    db.add(score)
+    heuristic = result["heuristic_score"]
+
+    score = db.query(JobScore).filter(JobScore.job_id == job.id).first()
+    saved = (score.tech_breakdown or {}).get("llm") if score else None
+    llm = saved
+    if allow_llm and heuristic >= get_config().score_threshold and (force_llm or not saved):
+        # se a nova chamada falhar, o resultado anterior continua valendo
+        llm = _call_llm(job, respect_throttle=not force_llm) or saved
+
+    if score is None:
+        score = JobScore(job_id=job.id)
+        db.add(score)
+
+    final = _blend(heuristic, llm) if llm else heuristic
+    score.heuristic_score = heuristic
+    score.llm_score = llm["overall_match"] if llm else None
+    score.final_score = final
+    score.classification = classify_score(final)
+    score.seniority_breakdown = result["seniority_breakdown"]
+    score.area_breakdown = result["area_breakdown"]
+    score.modality_breakdown = result["modality_breakdown"]
+    score.penalties = result["penalties"]
+    score.tech_breakdown = {**result["tech_breakdown"], **({"llm": llm} if llm else {})}
     db.flush()
     return score
 
 
-def score_all_unscored(db: Session) -> int:
-    jobs = (
-        db.query(Job)
-        .outerjoin(JobScore, Job.id == JobScore.job_id)
-        .filter(JobScore.id.is_(None))
-        .all()
-    )
-    for j in jobs:
-        score_and_persist(db, j)
+def score_payload(score: JobScore) -> dict:
+    """Formato usado pelas notificações."""
+    return {
+        "final_score": score.final_score,
+        "classification": score.classification,
+        "area_breakdown": score.area_breakdown,
+        "penalties": score.penalties,
+        "tech_breakdown": score.tech_breakdown,
+        "llm": (score.tech_breakdown or {}).get("llm"),
+        "heuristic_score": score.heuristic_score,
+        "llm_score": score.llm_score,
+    }
+
+
+def score_all(db: Session, *, only_unscored: bool = True) -> int:
+    """Pontua vagas do banco sem chamar o LLM (pode ser muita vaga de uma vez)."""
+    query = db.query(Job)
+    if only_unscored:
+        query = query.outerjoin(JobScore, Job.id == JobScore.job_id).filter(JobScore.id.is_(None))
+    jobs = query.all()
+    for job in jobs:
+        score_and_persist(db, job, allow_llm=False)
     db.commit()
     return len(jobs)
