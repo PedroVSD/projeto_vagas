@@ -1,4 +1,4 @@
-"""Fase 5 - Runner: pipeline Collect → Scoring → Notification (monólito modular).
+"""Fase 5 - Runner: coleta (`run_pipeline`) e, em seguida, análise e avisos (`run_evaluation`).
 
 Usado pelo scheduler e via CLI/API manual.
 Justificativa APScheduler (README § Decisões): mais simples que Celery+Redis para MVP,
@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import UTC, datetime
+from collections import Counter
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
-from app.core.locks import PipelineBusyError, pipeline_lock
+from app.core.locks import PipelineBusyError, evaluation_lock, pipeline_lock
+from app.services.evaluation import evaluate_and_notify
 from app.services.ingestion import ingest_all
 from app.sources.registry import get_enabled_sources
 
@@ -23,10 +24,9 @@ logger = logging.getLogger(__name__)
 
 
 def run_pipeline(sources: list | None = None) -> dict[str, Any]:
-    """Executa pipeline completo e retorna métricas.
+    """Coleta as fontes e retorna métricas: fetch -> normalize -> filtro -> dedup -> score.
 
-    Pipeline (Fase 5): cada fonte -> fetch -> normalize -> dedup -> score -> notify
-    (scoring e notificação já ocorrem dentro de ingest_all via ingest_source).
+    Não envia avisos: chame `run_evaluation` depois.
     Levanta PipelineBusyError se já houver uma coleta em andamento.
     """
     try:
@@ -39,17 +39,36 @@ def run_pipeline(sources: list | None = None) -> dict[str, Any]:
         return {"error": str(e)}
 
 
+def run_evaluation(metrics: dict[str, Any] | None = None) -> None:
+    """Análise do LLM e avisos. Pode levar minutos; nunca levanta exceção.
+
+    Se outra já estiver rodando, sai: ela mesma pega as vagas que acabaram de entrar.
+    metrics: execução que originou a chamada, completada com o resultado.
+    """
+    try:
+        with evaluation_lock() as acquired:
+            if not acquired:
+                logger.info("Análise já em andamento: as vagas novas entram na mesma fila")
+                return
+            with SessionLocal() as db:
+                result = evaluate_and_notify(db)
+        logger.info("Análise concluída: %s", result)
+        if metrics is not None:
+            metrics.update(result)
+    except Exception as e:
+        logger.error("Análise falhou: %s", type(e).__name__, exc_info=True)
+
+
 def scheduled_pipeline() -> None:
     """Versão do scheduler: se já houver coleta em andamento, pula esta rodada."""
     try:
-        run_pipeline()
+        run_evaluation(run_pipeline())
     except PipelineBusyError:
         logger.info("Coleta agendada pulada: já existe uma em andamento")
 
 
 def _run(sources: list) -> dict[str, Any]:
     start = time.time()
-    started_at = datetime.now(UTC)
     source_names = [s.name for s in sources]
     logger.info("Pipeline start sources=%s", source_names)
 
@@ -64,18 +83,11 @@ def _run(sources: list) -> dict[str, Any]:
         total_err = sum(r.get("errors", 0) for r in results)
 
         # Observabilidade (§16 - Fase 7)
-        # jobs scored já via ingestion; contar notificações e por fonte
         from app.core.metrics import record_run
-        from app.models.notification import Notification
 
-        try:
-            sent = (
-                db.query(Notification)
-                .filter(Notification.status == "sent", Notification.sent_at >= started_at)
-                .count()
-            )
-        except Exception:
-            sent = 0
+        reasons: Counter[str] = Counter()
+        for r in results:
+            reasons.update(r.get("discard_reasons", {}))
 
         elapsed = round(time.time() - start, 2)
         # erros por fonte
@@ -85,9 +97,11 @@ def _run(sources: list) -> dict[str, Any]:
             "new": total_new,
             "duplicates": total_dup,
             "discarded": sum(r.get("discarded", 0) for r in results),
+            "discard_reasons": dict(reasons.most_common()),
             "errors": total_err,
             "errors_by_source": errors_by_source,
-            "notifications_sent": sent,
+            # completado por run_evaluation
+            "notifications_sent": 0,
             "elapsed_s": elapsed,
             "sources": results,
         }
@@ -105,9 +119,11 @@ def _run(sources: list) -> dict[str, Any]:
 def run_digest() -> dict[str, Any]:
     """Gera e envia o digest diário com as vagas que ainda não foram enviadas."""
     from app.notifications.service import build_digest, get_enabled_providers, send_digest
+    from app.services.score_service import refresh_outdated_scores
 
     db = SessionLocal()
     try:
+        refresh_outdated_scores(db)
         digest = build_digest(db)
         providers = get_enabled_providers()
         if not providers:
@@ -118,3 +134,11 @@ def run_digest() -> dict[str, Any]:
         return {**digest, "sent": sent}
     finally:
         db.close()
+
+
+def run_score_refresh() -> None:
+    """Recalcula notas feitas com regras antigas, uma vez depois de atualizar o sistema."""
+    from app.services.score_service import refresh_outdated_scores
+
+    with SessionLocal() as db:
+        refresh_outdated_scores(db)

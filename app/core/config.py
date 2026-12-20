@@ -125,6 +125,7 @@ class Settings(BaseSettings):
     # gerenciadas pela tela Fontes
     custom_sources: list[CustomSourceItem] = Field(default=[])
     source_timeout: int = Field(default=20, ge=1, le=120)
+    source_workers: int = Field(default=4, ge=1, le=10)
     linkedin_locations: StrList = Field(
         default=[
             "Chile",
@@ -214,6 +215,8 @@ class Settings(BaseSettings):
     )
     tech_default_points: int = Field(default=2, ge=0, le=100)
     tech_cap: int = Field(default=25, ge=0, le=100)
+    require_technical_match: bool = Field(default=True)
+    min_technologies: int = Field(default=2, ge=1, le=20)
     experience_penalty_years: int = Field(default=8, ge=1, le=50)
     experience_penalty: int = Field(default=15, ge=0, le=100)
     onsite_penalty: int = Field(default=15, ge=0, le=100)
@@ -226,11 +229,13 @@ class Settings(BaseSettings):
     # Limiares
     score_threshold: int = Field(default=60, ge=0, le=100)
     immediate_threshold: int = Field(default=90, ge=0, le=100)
+    immediate_daily_limit: int = Field(default=5, ge=0, le=100)
 
     # Notificações - Telegram
     telegram_enabled: bool = Field(default=True)
     telegram_bot_token: str | None = Field(default=None)
     telegram_chat_id: str | None = Field(default=None)
+    telegram_buttons: bool = Field(default=True)
 
     # Notificações - Email
     email_enabled: bool = Field(default=True)
@@ -245,6 +250,7 @@ class Settings(BaseSettings):
     llm_provider: Literal["auto", "ollama", "openai", "disabled"] = Field(default="auto")
     llm_enabled: bool = Field(default=True)
     llm_weight: int = Field(default=30, ge=0, le=100, description="Peso do LLM na nota final (%)")
+    llm_max_per_run: int = Field(default=30, ge=1, le=500)
     llm_ignore_keeps_heuristic: bool = Field(default=True)
     llm_candidate_profile: str = Field(
         default="Júnior/Pleno em MLOps, Engenharia de Software, Dados e Ciência de Dados",

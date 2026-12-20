@@ -31,7 +31,8 @@ def is_relevant(job: dict) -> tuple[bool, str | None]:
         if contains_term(hay, term):
             return False, f"termo bloqueado ({term})"
 
-    if not job.get("technologies") and any(contains_term(hay, k) for k in cfg.non_tech_keywords):
+    # só o título: descrições técnicas citam "time de marketing" e afins
+    if not job.get("technologies") and any(contains_term(title, k) for k in cfg.non_tech_keywords):
         return False, "não técnica"
 
     # Só título ou dado estruturado da fonte bloqueiam. Descrições citam outros níveis

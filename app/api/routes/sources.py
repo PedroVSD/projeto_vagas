@@ -6,7 +6,7 @@ import itertools
 import re
 import unicodedata
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,7 @@ from app.sources.registry import (
     get_source_by_name,
     known_sources,
 )
+from app.workers.runner import run_evaluation
 
 router = APIRouter(prefix="/sources", tags=["sources"])
 
@@ -151,19 +152,27 @@ def set_enabled(source_name: str, state: SourceState, db: Session = Depends(get_
 
 
 @router.post("/ingest", summary="Ingere vagas das fontes ativas (ou das informadas)")
-def ingest(sources: list[str] | None = None, db: Session = Depends(get_db)):
+def ingest(
+    background: BackgroundTasks,
+    sources: list[str] | None = None,
+    db: Session = Depends(get_db),
+):
     unknown = set(sources or []) - set(known_sources())
     if unknown:
         raise HTTPException(404, f"Fontes não encontradas: {', '.join(sorted(unknown))}")
     with pipeline_lock():
-        return {"results": ingest_all(db, get_enabled_sources(sources or None))}
+        results = ingest_all(db, get_enabled_sources(sources or None))
+    background.add_task(run_evaluation)
+    return {"results": results}
 
 
 @router.post("/ingest/{source_name}", summary="Ingere vagas de uma fonte específica")
-def ingest_one(source_name: str, db: Session = Depends(get_db)):
+def ingest_one(source_name: str, background: BackgroundTasks, db: Session = Depends(get_db)):
     source = _source_or_404(source_name)
     with pipeline_lock():
-        return ingest_source(db, source)
+        metrics = ingest_source(db, source)
+    background.add_task(run_evaluation)
+    return metrics
 
 
 @router.get("/preview/{source_name}", summary="Preview normalizado + scoring sem persistir")

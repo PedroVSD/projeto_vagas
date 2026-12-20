@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from html import escape
 from typing import Any
 
 import httpx
@@ -15,6 +16,16 @@ logger = logging.getLogger(__name__)
 
 _last_telegram_send: float = 0.0
 
+# status -> texto do botão
+BUTTONS = {"saved": "Salvar", "applied": "Candidatei", "dismissed": "Descartar"}
+
+
+def job_buttons(job_id: int, prefix: str = "") -> list[dict[str, str]]:
+    return [
+        {"text": f"{prefix if i == 0 else ''}{label}", "callback_data": f"job:{job_id}:{status}"}
+        for i, (status, label) in enumerate(BUTTONS.items())
+    ]
+
 
 class TelegramProvider(NotificationProvider):
     name = "telegram"
@@ -23,11 +34,23 @@ class TelegramProvider(NotificationProvider):
         s = get_config()
         self.enabled = s.telegram_enabled
         self.throttle = s.telegram_throttle_seconds
+        self.buttons = s.telegram_buttons
         self.bot_token = bot_token or s.telegram_bot_token
         self.chat_id = chat_id or s.telegram_chat_id
 
     def is_enabled(self) -> bool:
         return bool(self.enabled and self.bot_token and self.chat_id)
+
+    def _keyboard(self, payload: dict[str, Any]) -> list[list[dict[str, str]]]:
+        if not self.buttons:
+            return []
+        if payload.get("job_id"):
+            return [job_buttons(payload["job_id"])]
+        # no resumo, uma linha por vaga, com o número dela na lista
+        return [
+            job_buttons(job_id, prefix=f"{i}. ")
+            for i, job_id in enumerate(payload.get("job_ids") or [], 1)
+        ]
 
     def send(self, payload: dict[str, Any]) -> bool:
         if not self.is_enabled():
@@ -46,15 +69,15 @@ class TelegramProvider(NotificationProvider):
         from app.notifications.formatting import format_job_message
 
         subject, body = format_job_message(payload, payload.get("score"))
-        # Telegram API: sendMessage
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        text = f"{subject}\n\n{body}"
-        # corta em 4096 chars (limite Telegram)
-        if len(text) > 4000:
-            text = text[:4000] + "\n... [cortado]"
+        # o limite do Telegram (4096) conta o texto já sem as tags
+        subject = subject[:500]
+        room = 4000 - len(subject)
+        if len(body) > room:
+            body = body[:room] + "\n... [cortado]"
+        keyboard = self._keyboard(payload)
 
-        # Markdown quebra com caracteres especiais (*_`[): se falhar, reenvia como texto puro
-        def _post(parse_mode: str | None) -> httpx.Response:
+        def _post(text: str, parse_mode: str | None) -> httpx.Response:
             message: dict[str, object] = {
                 "chat_id": self.chat_id,
                 "text": text,
@@ -62,21 +85,17 @@ class TelegramProvider(NotificationProvider):
             }
             if parse_mode:
                 message["parse_mode"] = parse_mode
+            if keyboard:
+                message["reply_markup"] = {"inline_keyboard": keyboard}
             with httpx.Client(timeout=10) as c:
                 return c.post(url, json=message)
 
         try:
-            # 1ª tentativa: Markdown (formatação **)
-            r = _post(None if payload.get("body") else "Markdown")
+            html_text = f"<b>{escape(subject, quote=False)}</b>\n\n{escape(body, quote=False)}"
+            r = _post(html_text, "HTML")
             if r.status_code == 400:
-                # log corpo do erro para diagnóstico (ex: can't parse entities)
-                try:
-                    err_data = r.json()
-                    logger.warning("Telegram 400 Markdown: %s -> retry plain", err_data)
-                except Exception:
-                    logger.warning("Telegram 400 Markdown text: %s -> retry plain", r.text[:500])
-                # 2ª tentativa: sem parse_mode (plain)
-                r = _post(None)
+                logger.warning("Telegram recusou a formatação: reenviando como texto puro")
+                r = _post(f"{subject}\n\n{body}", None)
             r.raise_for_status()
             data = r.json()
             if not data.get("ok"):

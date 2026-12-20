@@ -1,24 +1,27 @@
-"""Ingestão: coleta -> normalização -> filtro -> deduplicação -> score -> notificação.
+"""Ingestão: coleta -> normalização -> filtro -> deduplicação -> score heurístico.
 
+LLM e avisos vêm depois, em `evaluation.py`, quando já se sabe quais são as melhores.
 Cada vaga tem a própria transação: um registro problemático não afeta os demais.
 """
 
 from __future__ import annotations
 
 import logging
+from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.runtime_config import get_config
 from app.models.company import Company
 from app.models.job import Job
 from app.models.job_source import JobSource as JobSourceModel
-from app.notifications.service import notify_job
 from app.scoring.filters import is_relevant
 from app.services.deduplication import build_fingerprint
-from app.services.score_service import score_and_persist, score_payload
-from app.sources.base import JobSource, NormalizedJob
+from app.services.score_service import score_and_persist
+from app.sources.base import JobSource, NormalizedJob, RawJob
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +85,14 @@ def _find_existing(db: Session, norm: NormalizedJob, source_id: int) -> Job | No
     return None
 
 
-def _process(db: Session, norm: NormalizedJob, source_id: int) -> str:
-    """Grava e notifica uma vaga. Retorna 'new', 'duplicates' ou 'discarded'."""
+def _reason_group(reason: str | None) -> str:
+    """Agrupa variações do mesmo motivo: "exige 8+ anos" e "exige 10+ anos" contam juntas."""
+    reason = reason or "outro"
+    return "experiência exigida" if reason.startswith("exige ") else reason
+
+
+def _process(db: Session, norm: NormalizedJob, source_id: int) -> tuple[str, str | None]:
+    """Grava uma vaga. Retorna ('new' | 'duplicates' | 'discarded', motivo do descarte)."""
     norm.title = _clean(norm.title, 500) or "Sem título"
     norm.company_name = _clean(norm.company_name, 255) or "Desconhecida"
     norm.location = _clean(norm.location, 255)
@@ -103,7 +112,7 @@ def _process(db: Session, norm: NormalizedJob, source_id: int) -> str:
     )
     if not relevant:
         logger.debug("Vaga descartada (%s): %s", reason, norm.title)
-        return "discarded"
+        return "discarded", _reason_group(reason)
 
     job = _find_existing(db, norm, source_id)
     outcome = "duplicates" if job else "new"
@@ -133,27 +142,26 @@ def _process(db: Session, norm: NormalizedJob, source_id: int) -> str:
             job.seniority = norm.seniority or job.seniority
         db.flush()
 
-    score = score_and_persist(db, job)
+    score_and_persist(db, job)
     db.commit()
-
-    try:
-        notify_job(db, job, score_payload(score))
-    except Exception as e:
-        db.rollback()
-        logger.warning("Notificação falhou job %s: %s", norm.title, e)
-    return outcome
+    return outcome, None
 
 
-def ingest_source(db: Session, source: JobSource) -> dict:
-    """Ingere uma fonte e retorna as métricas da execução."""
+def ingest_source(db: Session, source: JobSource, raws: list[RawJob] | None = None) -> dict:
+    """Ingere uma fonte e retorna as métricas. `raws`: vagas já lidas, para não buscar de novo."""
     source_id = _get_or_create_source_model(db, source).id
     db.commit()
 
-    raws = source.fetch_jobs()
+    if raws is None:
+        raws = source.fetch_jobs()
+    reasons: Counter[str] = Counter()
     counts = {"new": 0, "duplicates": 0, "discarded": 0, "errors": 0}
     for raw in raws:
         try:
-            counts[_process(db, source.normalize_job(raw), source_id)] += 1
+            outcome, reason = _process(db, source.normalize_job(raw), source_id)
+            counts[outcome] += 1
+            if reason:
+                reasons[reason] += 1
         except Exception as e:
             db.rollback()
             logger.exception("Erro ao ingerir job %s: %s", raw.url if raw else "?", e)
@@ -164,28 +172,40 @@ def ingest_source(db: Session, source: JobSource) -> dict:
     )
     db.commit()
 
-    metrics = {"source": source.name, "collected": len(raws), **counts}
+    metrics = {
+        "source": source.name,
+        "collected": len(raws),
+        **counts,
+        "discard_reasons": dict(reasons.most_common()),
+    }
     logger.info("Ingest %s: %s", source.name, metrics)
     return metrics
 
 
 def ingest_all(db: Session, sources: list[JobSource]) -> list[dict]:
+    """Lê as fontes em paralelo; a gravação é sequencial, na ordem das fontes."""
     results: list[dict] = []
-    for s in sources:
-        try:
-            results.append(ingest_source(db, s))
-        except Exception as e:
-            db.rollback()
-            logger.exception("Fonte %s falhou completamente: %s", s.name, e)
-            results.append(
-                {
-                    "source": s.name,
-                    "collected": 0,
-                    "new": 0,
-                    "duplicates": 0,
-                    "discarded": 0,
-                    "errors": 1,
-                    "error": str(e),
-                }
-            )
+    if not sources:
+        return results
+    with ThreadPoolExecutor(max_workers=get_config().source_workers) as pool:
+        fetches = [(s, pool.submit(s.fetch_jobs)) for s in sources]
+        for s, fetch in fetches:
+            results.append(_ingest_fetched(db, s, fetch))
     return results
+
+
+def _ingest_fetched(db: Session, s: JobSource, fetch: Future[list[RawJob]]) -> dict:
+    try:
+        return ingest_source(db, s, fetch.result())
+    except Exception as e:
+        db.rollback()
+        logger.exception("Fonte %s falhou completamente: %s", s.name, e)
+        return {
+            "source": s.name,
+            "collected": 0,
+            "new": 0,
+            "duplicates": 0,
+            "discarded": 0,
+            "errors": 1,
+            "error": str(e),
+        }

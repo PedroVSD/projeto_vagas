@@ -156,3 +156,91 @@ def test_notify_job_creates_notification_mocked_db():
     assert len(result) == 1
     mock_db.add.assert_called()
     mock_provider.send.assert_called_once()
+
+
+def _capture(replies):
+    """Cliente httpx falso: guarda os pedidos e devolve as respostas na ordem."""
+    import json
+
+    import httpx
+
+    sent = []
+    real = httpx.Client
+
+    def handler(request):
+        sent.append((request.url.path.rsplit("/", 1)[-1], json.loads(request.content)))
+        return replies.pop(0) if replies else httpx.Response(200, json={"ok": True, "result": []})
+
+    return sent, lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
+
+
+def test_telegram_message_escapes_html_and_has_buttons():
+    from app.notifications import telegram
+
+    sent, client = _capture([])
+    payload = {"job_id": 7, "title": "Dev <C++> & Go", "company": "X", "url": "https://x.test"}
+    with patch.object(telegram.httpx, "Client", client):
+        assert telegram.TelegramProvider("t", "1").send(payload) is True
+    message = sent[0][1]
+    assert "<b>Dev &lt;C++&gt; &amp; Go — X</b>" in message["text"]
+    row = message["reply_markup"]["inline_keyboard"][0]
+    assert [b["callback_data"] for b in row] == ["job:7:saved", "job:7:applied", "job:7:dismissed"]
+
+
+def test_telegram_digest_has_one_button_row_per_job():
+    from app.notifications.telegram import TelegramProvider
+
+    rows = TelegramProvider("t", "1")._keyboard({"job_ids": [4, 9]})
+    assert [r[0]["text"] for r in rows] == ["1. Salvar", "2. Salvar"]
+    assert rows[1][2]["callback_data"] == "job:9:dismissed"
+
+
+def test_bot_only_accepts_configured_chat():
+    import httpx
+
+    from app.notifications import telegram_bot
+    from app.notifications.telegram import job_buttons
+
+    def click(update_id, chat_id):
+        return {
+            "update_id": update_id,
+            "callback_query": {
+                "id": str(update_id),
+                "data": "job:7:saved",
+                "message": {
+                    "message_id": 5,
+                    "chat": {"id": chat_id},
+                    "reply_markup": {"inline_keyboard": [job_buttons(7)]},
+                },
+            },
+        }
+
+    updates = {"ok": True, "result": [click(10, 666), click(11, 1)]}
+    sent, client = _capture([httpx.Response(200, json=updates)])
+    bot = telegram_bot.TelegramBot(should_run=lambda: True)
+    with (
+        patch.object(telegram_bot.httpx, "Client", client),
+        patch.object(telegram_bot, "apply_click", return_value=("Vaga salva", "saved")) as apply,
+    ):
+        bot.poll("token", "1")
+        bot.poll("token", "1")
+    apply.assert_called_once()
+    assert [name for name, _ in sent] == [
+        "getUpdates",
+        "answerCallbackQuery",
+        "editMessageReplyMarkup",
+        "getUpdates",
+    ]
+    marked = sent[2][1]["reply_markup"]["inline_keyboard"][0]
+    assert [b["text"] for b in marked] == ["✓ Salvar", "Candidatei", "Descartar"]
+    assert sent[3][1]["offset"] == 12
+
+
+def test_message_shows_llm_reason_and_gaps():
+    llm = {"reason": "Boa aderência", "missing_requirements": ["Kafka"], "matching_skills": ["Go"]}
+    _, body = format_job_message(
+        {"title": "T", "url": "u", "modality": "hibrido"},
+        {"final_score": 80, "classification": "muito_relevante", "llm": llm, "penalties": {}},
+    )
+    assert "Muito relevante · Híbrido" in body
+    assert "Por que combina: Boa aderência" in body and "O que falta: Kafka" in body

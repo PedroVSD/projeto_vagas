@@ -1,13 +1,13 @@
 """Scoring: heurística + LLM opcional.
 
-O LLM só é chamado para vagas candidatas e uma vez por vaga: o resultado fica salvo e é
-reaproveitado quando a vaga reaparece nas coletas seguintes.
+A coleta só calcula a heurística. O LLM é chamado pela fila em `evaluation.py`, uma vez por
+vaga: o resultado fica salvo e é reaproveitado quando ela reaparece nas coletas seguintes.
 """
 
 from __future__ import annotations
 
 import logging
-import time
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
@@ -18,17 +18,13 @@ from app.scoring.heuristic import classify_score, score_job
 
 logger = logging.getLogger(__name__)
 
-_last_llm_call: float = 0.0
+# Aumente ao mudar as regras no código: as notas antigas são recalculadas ao iniciar.
+RULES_VERSION = 1
 
 
-def _call_llm(job: Job, respect_throttle: bool) -> dict | None:
-    """Classifica com o LLM; None se desligado, em throttling ou com falha."""
-    global _last_llm_call
-    cfg = get_config()
-    if not cfg.llm_enabled:
-        return None
-    if respect_throttle and time.time() - _last_llm_call < cfg.llm_throttle_seconds:
-        logger.info("LLM em throttling: job %s fica para uma próxima coleta", job.id)
+def _call_llm(job: Job) -> dict | None:
+    """Classifica com o LLM; None se desligado ou com falha."""
+    if not get_config().llm_enabled:
         return None
     try:
         from app.scoring.llm import get_llm_provider
@@ -36,7 +32,6 @@ def _call_llm(job: Job, respect_throttle: bool) -> dict | None:
         provider = get_llm_provider()
         if not provider.is_enabled():
             return None
-        _last_llm_call = time.time()
         result = provider.classify(
             {
                 "title": job.title,
@@ -68,13 +63,10 @@ def _blend(heuristic: int, llm: dict) -> int:
     return max(0, min(100, final))
 
 
-def score_and_persist(
-    db: Session, job: Job, *, force_llm: bool = False, allow_llm: bool = True
-) -> JobScore:
-    """Calcula e grava o score.
+def score_and_persist(db: Session, job: Job, *, call_llm: bool = False) -> JobScore:
+    """Calcula e grava o score, reaproveitando a análise do LLM já salva.
 
-    force_llm: ignora resultado salvo e throttling (ação manual).
-    allow_llm: False evita novas chamadas, mas mantém o resultado já salvo.
+    call_llm: pede uma análise nova, se a vaga atingir o score mínimo.
     """
     result = score_job(
         {
@@ -91,15 +83,20 @@ def score_and_persist(
     score = db.query(JobScore).filter(JobScore.job_id == job.id).first()
     saved = (score.tech_breakdown or {}).get("llm") if score else None
     llm = saved
-    if allow_llm and heuristic >= get_config().score_threshold and (force_llm or not saved):
+    if call_llm and heuristic >= get_config().score_threshold:
         # se a nova chamada falhar, o resultado anterior continua valendo
-        llm = _call_llm(job, respect_throttle=not force_llm) or saved
+        llm = _call_llm(job) or saved
 
     if score is None:
         score = JobScore(job_id=job.id)
         db.add(score)
 
     final = _blend(heuristic, llm) if llm else heuristic
+    if not result["technical_match"]:
+        final = min(final, heuristic)  # o LLM não resgata vaga fora da área
+    if call_llm:
+        score.evaluated_at = datetime.now(UTC)
+    score.rules_version = RULES_VERSION
     score.heuristic_score = heuristic
     score.llm_score = llm["overall_match"] if llm else None
     score.final_score = final
@@ -134,6 +131,17 @@ def score_all(db: Session, *, only_unscored: bool = True) -> int:
         query = query.outerjoin(JobScore, Job.id == JobScore.job_id).filter(JobScore.id.is_(None))
     jobs = query.all()
     for job in jobs:
-        score_and_persist(db, job, allow_llm=False)
+        score_and_persist(db, job)
     db.commit()
+    return len(jobs)
+
+
+def refresh_outdated_scores(db: Session) -> int:
+    """Recalcula, sem chamar o LLM, as notas feitas com regras antigas."""
+    jobs = db.query(Job).join(JobScore).filter(JobScore.rules_version < RULES_VERSION).all()
+    for job in jobs:
+        score_and_persist(db, job)
+    db.commit()
+    if jobs:
+        logger.info("Notas recalculadas com as regras atuais: %d", len(jobs))
     return len(jobs)

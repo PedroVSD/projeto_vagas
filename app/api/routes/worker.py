@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, BackgroundTasks, Request
 
 from app.core.runtime_config import get_config
-from app.workers.runner import run_digest, run_pipeline
+from app.workers.runner import run_digest, run_evaluation, run_pipeline
 
 router = APIRouter(prefix="/worker", tags=["worker"])
 
@@ -27,8 +27,10 @@ def status(request: Request):
 
 
 @router.post("/run", summary="Executa pipeline manualmente (coleta+scoring+notificação)")
-def run():
+def run(background: BackgroundTasks):
+    """Responde ao fim da coleta; análise do LLM e avisos continuam em segundo plano."""
     metrics = run_pipeline()
+    background.add_task(run_evaluation, metrics)
     return metrics
 
 

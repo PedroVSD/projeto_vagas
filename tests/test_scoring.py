@@ -1,3 +1,5 @@
+import pytest
+
 from app.scoring.filters import is_relevant
 from app.scoring.heuristic import classify_score, score_job
 
@@ -122,3 +124,62 @@ def test_pleno_score_relevante():
     }
     res = score_job(job)
     assert res["final_score"] >= 70
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Junior Data Engineer",
+        "Engenheiro de Software Júnior",
+        "Engenheira de Dados Jr",
+        "Desenvolvedor(a) Python",
+        "Desenvolvedora Back-end",
+        "Desarrollador Web",
+        "Ingeniero de Datos",
+        "Analista de Dados Pleno",
+    ],
+)
+def test_area_in_title_is_enough(title):
+    res = score_job({"title": title, "modality": "remoto", "seniority": "junior"})
+    assert res["technical_match"] is True
+    assert "sem_perfil_tecnico" not in res["penalties"]
+
+
+@pytest.mark.parametrize(
+    ("title", "technologies"),
+    [
+        ("Assistente Administrativo Júnior", []),
+        ("Analista Júnior", ["SQL"]),
+        ("Analista Júnior", ["Git", "Linux"]),  # fora da lista pontuada
+        ("Desenvolvedor de Negócios Júnior", []),
+    ],
+)
+def test_without_technical_match_stays_below_threshold(title, technologies):
+    res = score_job(
+        {
+            "title": title,
+            "modality": "remoto",
+            "seniority": "junior",
+            "technologies": technologies,
+        }
+    )
+    assert res["final_score"] < 40  # score mínimo do YAML
+    assert res["penalties"]["sem_perfil_tecnico"] < 0
+
+
+def test_two_technologies_are_enough():
+    job = {"title": "Analista Júnior", "technologies": ["Python", "SQL"], "seniority": "junior"}
+    assert score_job(job)["technical_match"] is True
+
+
+def test_non_tech_terms_count_only_in_title():
+    job = {
+        "title": "Junior Backend Developer",
+        "description": "Você vai apoiar o time de marketing e vendas",
+        "seniority": "junior",
+    }
+    assert is_relevant(job)[0] is True
+    assert "nao_tecnica" not in score_job(job)["penalties"]
+    sales = {**job, "title": "Analista de Marketing"}
+    assert is_relevant(sales)[0] is False
+    assert "nao_tecnica" in score_job(sales)["penalties"]

@@ -11,17 +11,38 @@ from app.core.runtime_config import get_config
 from app.services.normalization import contains_term, required_experience_years
 
 # Área (§6) - detecção por keywords no título+descrição
+_ENG = r"\b(?:engenh(?:eir[oa]|aria)|ingenier[oa]|ingenier[íi]a) (?:de |en )?"
+
 AREA_KEYWORDS: dict[str, list[str]] = {
     "mlops": [r"\bmlops\b", r"\bmachine learning operations\b"],
     "ml_engineering": [
         r"\bmachine learning engineer\b",
         r"\bml engineer\b",
         r"\bmlops engineer\b",
+        _ENG + r"(?:machine learning|aprendizado de m[áa]quina|ml)\b",
     ],
-    "data_engineering": [r"\bdata engineer", r"\bdata engineering\b"],
-    "software_engineering": [r"\bsoftware engineer", r"\bsoftware engineering\b"],
-    "data_science": [r"\bdata scientist\b", r"\bdata science\b", r"\bcientista de dados\b"],
-    "ai_engineering": [r"\bai engineer\b", r"\bintelligence engineer\b"],
+    "data_engineering": [r"\bdata engineer", _ENG + r"da[dt]os\b"],
+    "software_engineering": [
+        r"\bsoftware engineer",
+        r"\b(?:software|python|java|web|full.?stack|front.?end|back.?end) developer\b",
+        _ENG + r"software\b",
+        r"\bdesenvolvedor(?:a|\(a\)|/a)?(?!\w)(?! de neg[óo]cios)",
+        r"\bdesarrollador(?:a|\(a\)|/a)?(?!\w)(?! de negocios)",
+        r"\bprogramador(?:a|\(a\)|/a)?(?!\w)",
+    ],
+    "data_science": [
+        r"\bdata scientist\b",
+        r"\bdata science\b",
+        r"\bcientista de dados\b",
+        r"\bci[êe]ncia de dados\b",
+        r"\bcient[íi]fic[oa] de datos\b",
+        r"\bciencia de datos\b",
+    ],
+    "ai_engineering": [
+        r"\bai engineer\b",
+        r"\bintelligence engineer\b",
+        _ENG + r"(?:ia|intelig[êe]ncia artificial|inteligencia artificial)\b",
+    ],
     "golang": [
         r"\bgolang\b",
         r"\bgo developer\b",
@@ -30,10 +51,10 @@ AREA_KEYWORDS: dict[str, list[str]] = {
         r"\bdesarrollador go\b",
         r"\bbackend go\b",
     ],
-    "backend": [r"\bbackend\b"],
+    "backend": [r"\bback.?end\b"],
     "devops_platform": [r"\bdevops\b", r"\bplatform engineer\b", r"\bplatform engineering\b"],
     "analytics_engineering": [r"\banalytics engineer\b"],
-    "data_analyst": [r"\bdata analyst\b", r"\banalista de dados\b"],
+    "data_analyst": [r"\bdata analyst\b", r"\banalista de da[dt]os\b"],
 }
 
 
@@ -49,17 +70,27 @@ def score_seniority(seniority: str | None) -> tuple[int, dict]:
     return pts, {"seniority": seniority, "points": pts}
 
 
+def _area_matches(text: str, area: str) -> bool:
+    patterns = AREA_KEYWORDS.get(area)
+    # área criada pelo painel: busca literal pelo nome
+    return _match_any(text, patterns) if patterns else contains_term(text, area.replace("_", " "))
+
+
+def has_technical_match(title: str, technologies: list[str] | None) -> bool:
+    """Área de interesse no título ou tecnologias suficientes da lista pontuada."""
+    cfg = get_config()
+    if any(pts > 0 and _area_matches(title, area) for area, pts in cfg.area_scores.items()):
+        return True
+    known = {t for t in technologies or [] if cfg.tech_scores.get(t, 0) > 0}
+    return len(known) >= cfg.min_technologies
+
+
 def score_area(title: str, description: str | None) -> tuple[int, dict]:
     hay = f"{title} {description or ''}"
     best_area = None
     best_pts = 0
     for area, pts in get_config().area_scores.items():
-        patterns = AREA_KEYWORDS.get(area)
-        # área criada pelo painel: busca literal pelo nome
-        matched = (
-            _match_any(hay, patterns) if patterns else contains_term(hay, area.replace("_", " "))
-        )
-        if matched:
+        if _area_matches(hay, area):
             if pts > best_pts:
                 best_pts = pts
                 best_area = area
@@ -103,7 +134,7 @@ def score_penalties(
         penalties[f"experiencia_{cfg.experience_penalty_years}_anos"] = -cfg.experience_penalty
     if modality == "presencial":
         penalties["presencial"] = -cfg.onsite_penalty
-    if any(contains_term(hay, k) for k in cfg.non_tech_keywords):
+    if any(contains_term(title, k) for k in cfg.non_tech_keywords):
         penalties["nao_tecnica"] = -cfg.non_tech_penalty
 
     penalties = {k: v for k, v in penalties.items() if v}
@@ -148,13 +179,22 @@ def score_job(job: dict) -> dict:
     raw = s_sen + s_area + s_mod + s_tech + s_pen
     # Adiciona base 30: júnior típico 85+30=115 -> cap 100.
     # Sem base seria 85 -> muito_relevante (razoável). Mantemos base 30 e clamp 0-100.
-    base = get_config().score_base
+    cfg = get_config()
+    base = cfg.score_base
     final = raw + base
     final = max(0, min(100, final))
+
+    # senioridade e modalidade sozinhas não bastam para recomendar ou notificar
+    technical = not cfg.require_technical_match or has_technical_match(title, techs)
+    ceiling = max(0, cfg.score_threshold - 1)
+    if not technical and final > ceiling:
+        b_pen = {**b_pen, "sem_perfil_tecnico": ceiling - final}
+        final = ceiling
 
     return {
         "heuristic_score": final,
         "final_score": final,
+        "technical_match": technical,
         "classification": classify_score(final),
         "breakdown": {
             "seniority": b_sen,

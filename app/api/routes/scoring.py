@@ -60,7 +60,7 @@ def recompute(job_id: int, db: Session = Depends(get_db)):
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    score = score_and_persist(db, job, force_llm=True)
+    score = score_and_persist(db, job, call_llm=True)
     db.commit()
     return {
         "job_id": job.id,

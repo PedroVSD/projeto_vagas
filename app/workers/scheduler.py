@@ -19,7 +19,9 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.core.locks import Leadership
 from app.core.logging import setup_logging
 from app.core.runtime_config import get_config
-from app.workers.runner import run_digest, scheduled_pipeline
+from app.notifications.telegram_bot import TelegramBot
+from app.services import evaluation
+from app.workers.runner import run_digest, run_score_refresh, scheduled_pipeline
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -33,16 +35,23 @@ class SchedulerManager:
         self.leadership = leadership or Leadership()
         self._applied: dict[str, tuple] = {}
         self._started_once = False
+        self._refreshed = False
+        # só o líder lê os cliques: o Telegram não aceita dois leitores do mesmo bot
+        self.bot = TelegramBot(should_run=lambda: self.leadership.is_held)
 
     def start(self) -> None:
+        evaluation.stop_event.clear()
         self.scheduler.add_job(
             self.sync, IntervalTrigger(seconds=SYNC_SECONDS), id="sync", max_instances=1
         )
         self.scheduler.start()
         self.sync()
+        self.bot.start()
         logger.info("Scheduler iniciado")
 
     def shutdown(self, wait: bool = False) -> None:
+        evaluation.stop_event.set()
+        self.bot.stop()
         if self.scheduler.running:
             self.scheduler.shutdown(wait=wait)
         self.leadership.release()
@@ -52,6 +61,9 @@ class SchedulerManager:
         cfg = get_config()
         leader = self.leadership.hold()
         active = leader and cfg.scheduler_enabled
+        if leader and not self._refreshed:
+            self._refreshed = True
+            self.scheduler.add_job(run_score_refresh, DateTrigger(), id="refresh_scores")
 
         self._apply(
             "pipeline",

@@ -4,7 +4,7 @@ Serviço de coleta, normalização, deduplicação, scoring e notificação de v
 
 ```
 [Scheduler] → [Coleta] → [Normalização] → [Filtro de perfil] → [Deduplicação]
-           → [Score 0-100] → [LLM opcional] → [PostgreSQL] → [Email / Telegram]
+           → [Score 0-100] → [PostgreSQL] → [Fila do LLM] → [Email / Telegram]
 ```
 
 ---
@@ -44,11 +44,12 @@ Monólito modular com adapters para fontes de vagas e providers de notificação
 2. Cada fonte implementa `fetch_jobs()` e `normalize_job()`.
 3. O filtro de perfil descarta vagas sem aderência antes de gravar.
 4. Duplicatas são reconhecidas por fingerprint, URL ou mesma empresa + título + local em outra fonte.
-5. O score é calculado e persistido em `job_scores`.
-6. Vagas a partir do score mínimo passam pelo LLM uma única vez; o resultado é reaproveitado.
-7. A partir de `IMMEDIATE_THRESHOLD`, a vaga é enviada na hora. Entre `SCORE_THRESHOLD` e ele, vai no digest diário, sem repetição.
+5. O score é calculado e persistido em `job_scores`. Sem área reconhecida no título nem 2 tecnologias da lista, a nota fica abaixo do mínimo.
+6. Terminada a coleta, as vagas a partir do score mínimo entram na fila do LLM, da maior nota para a menor. Cada uma espera o intervalo entre chamadas; são até 30 por coleta, e o resto fica para a próxima. Sem LLM disponível, vale a nota heurística.
+7. As melhores a partir de `IMMEDIATE_THRESHOLD` são enviadas, até 5 por dia. As demais acima de `SCORE_THRESHOLD` concorrem ao digest diário, sem repetição.
+8. Só vagas novas são enviadas: as que você salvou, enviou ou descartou ficam de fora.
 
-Só uma coleta roda por vez, e só um processo (API ou worker) comanda a agenda. O controle usa advisory locks do PostgreSQL.
+As fontes são lidas em paralelo (4 por vez), e a gravação é sequencial. Só uma coleta roda por vez, e só um processo (API ou worker) comanda a agenda. O controle usa advisory locks do PostgreSQL.
 
 ---
 
@@ -119,6 +120,18 @@ ALLOWED_HOSTS=localhost,127.0.0.1,api,192.168.0.10
 
 Com `API_TOKEN`, a interface pede o token, e as chamadas usam `Authorization: Bearer <token>`.
 
+### Limites de envio
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `IMMEDIATE_DAILY_LIMIT` | `5` | Avisos imediatos por dia (`0` deixa só o resumo) |
+| `DIGEST_LIMIT` | `10` | Vagas por resumo |
+| `LLM_MAX_PER_RUN` | `30` | Análises do LLM por coleta |
+| `REQUIRE_TECHNICAL_MATCH` | `true` | Exige área no título ou tecnologias suficientes |
+| `MIN_TECHNOLOGIES` | `2` | Quantas tecnologias bastam |
+| `SOURCE_WORKERS` | `4` | Fontes lidas ao mesmo tempo |
+| `TELEGRAM_BUTTONS` | `true` | Botões nas mensagens do Telegram |
+
 ### Arquivo `.env`
 
 Copie o arquivo de exemplo e ajuste as variáveis:
@@ -134,8 +147,8 @@ cp .env.example .env
 | `APP_ENV` | `development` | Ambiente da aplicação |
 | `DATABASE_URL` | `postgresql+psycopg://postgres:postgres@localhost:5432/job_finder` | Conexão PostgreSQL |
 | `API_TOKEN` | — | Exige token de acesso, se definido |
-| `SCORE_THRESHOLD` | `60` | Score mínimo para digest |
-| `IMMEDIATE_THRESHOLD` | `90` | Score mínimo para envio imediato |
+| `SCORE_THRESHOLD` | `40` | Score mínimo para digest |
+| `IMMEDIATE_THRESHOLD` | `70` | Score mínimo para envio imediato |
 | `LLM_PROVIDER` | `auto` | `ollama`, `openai`, `auto` ou `disabled` |
 | `LLM_ENABLED` | `true` | Habilita classificação por LLM |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | — | Credenciais do Telegram |
@@ -144,6 +157,8 @@ cp .env.example .env
 | `SCHEDULER_INTERVAL_MINUTES` | `60` | Intervalo de coleta |
 | `DIGEST_ENABLED` / `DIGEST_TIME` | `true` / `08:00` | Digest diário |
 | `LOG_FORMAT` | `text` | `text` ou `json` |
+
+Os limiares 40 e 70 vêm do `config/search_queries.yaml`. O `.env.example` não os define mais; se o seu `.env` ainda tiver `SCORE_THRESHOLD` ou `IMMEDIATE_THRESHOLD`, o valor dele prevalece.
 
 ### Queries de busca
 
@@ -241,6 +256,7 @@ Views disponíveis:
 
 - **Dashboard:** KPIs, classificação por score, execuções recentes e saúde dos componentes.
 - **Vagas:** recomendadas, listagem paginada com filtros e busca textual.
+- **Candidaturas:** vagas salvas, enviadas, em entrevista, encerradas e descartadas, com anotações.
 - **Fontes:** adicionar, testar, pausar e remover fontes; coleta individual ou em lote.
 - **Notificações:** providers, digest, histórico e envio de teste.
 - **Scoring / LLM:** status do provider, classificação manual e recomputação.
@@ -285,7 +301,9 @@ Implementadas via interface `NotificationProvider`:
 - Email (SMTP)
 - Pontos de extensão para WhatsApp, Discord e Slack
 
-Cada notificação inclui título, empresa, local, modalidade, senioridade, score, tecnologias, justificativa, gaps e link de candidatura.
+Cada notificação traz título, empresa, nota, modalidade, senioridade, local, por que combina, o que falta e o link de candidatura.
+
+No Telegram, os botões **Salvar**, **Candidatei** e **Descartar** atualizam a vaga no painel; tocar de novo no mesmo botão desfaz. A aplicação consulta o Telegram, então nada fica exposto à internet, e só o chat configurado é aceito. O bot não pode ter webhook nem ser lido por outro programa ao mesmo tempo.
 
 ---
 
@@ -303,12 +321,14 @@ docker run -d --rm --name jf-test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=jf_te
 TEST_DATABASE_URL=postgresql+psycopg://postgres:test@127.0.0.1:55432/jf_test uv run pytest
 ```
 
+O GitHub Actions (`.github/workflows/ci.yml`) roda lint e todos os testes, inclusive os de integração.
+
 ---
 
 ## Observabilidade
 
 - Logs estruturados com `LOG_FORMAT=json` (pronto para Loki/Grafana).
-- Métricas por execução: coletadas, novas, duplicadas, descartadas, erros por fonte, notificações e tempo.
+- Métricas por execução: coletadas, novas, duplicadas, descartadas (com o motivo), erros por fonte, notificações e tempo.
 - Prometheus: `GET /metrics`.
 - Health detalhado: `GET /health/detailed`.
 - Falhas em uma fonte/provider não derrubam o pipeline.

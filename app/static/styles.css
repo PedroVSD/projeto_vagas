@@ -146,7 +146,8 @@ input[type="checkbox"] { width: 17px; height: 17px; flex: none; margin: 0; paddi
 .job-desc { margin: 6px 0 0; max-width: 85ch; color: var(--ink-2); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .job .chips { margin-top: 8px; }
 .job-note { margin-top: 6px; font-size: 12.5px; }
-.job-actions { display: flex; gap: 6px; }
+.job-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 260px; }
+.job-notes { margin: 6px 0 0; max-width: 75ch; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .job.compact { grid-template-columns: 44px minmax(0, 1fr) auto; gap: 0 12px; align-items: center; padding: 10px 0; }
 .job.compact .score { width: 44px; height: 40px; }
 .job.compact .score b { font-size: 17px; }
@@ -258,6 +259,11 @@ input[type="time"] { width: 130px; }
 .save-bar .btn.primary { background: var(--paper); color: var(--ink); }
 .save-bar :focus-visible { outline-color: var(--paper); }
 
+.mb { margin-bottom: 20px; }
+summary.card-head { cursor: pointer; }
+.reasons summary { cursor: pointer; }
+.reasons ul { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--ink-2); }
+
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } .toast { transition: none; } }
 @media (max-width: 1100px) {
   .two-col, .three-col { grid-template-columns: minmax(0, 1fr); }
@@ -288,7 +294,7 @@ input[type="time"] { width: 130px; }
   .job { grid-template-columns: 52px minmax(0, 1fr); gap: 8px 14px; }
   .job .score { width: 52px; height: 52px; }
   .job .score b { font-size: 20px; }
-  .job:not(.compact) .job-actions { grid-column: 2; }
+  .job:not(.compact) .job-actions { grid-column: 2; justify-content: flex-start; max-width: none; }
   .bar-row { grid-template-columns: 96px 1fr 34px; }
   .source-card { flex-wrap: wrap; }
   .filter-input { width: 100%; }

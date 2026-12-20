@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 PIPELINE_LOCK = 718_001
 SCHEDULER_LOCK = 718_002
+EVALUATION_LOCK = 718_003
 
 
 class PipelineBusyError(RuntimeError):
@@ -36,17 +37,31 @@ def _try_lock(conn: Connection, key: int) -> bool:
 
 
 @contextmanager
-def pipeline_lock() -> Iterator[None]:
+def _exclusive(key: int) -> Iterator[bool]:
+    """Entrega True se obteve a trava, que é solta na saída."""
     conn = _connect()
     try:
-        if not _try_lock(conn, PIPELINE_LOCK):
-            raise PipelineBusyError
+        acquired = _try_lock(conn, key)
         try:
-            yield
+            yield acquired
         finally:
-            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": PIPELINE_LOCK})
+            if acquired:
+                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
     finally:
         conn.close()
+
+
+@contextmanager
+def pipeline_lock() -> Iterator[None]:
+    with _exclusive(PIPELINE_LOCK) as acquired:
+        if not acquired:
+            raise PipelineBusyError
+        yield
+
+
+def evaluation_lock():
+    """Trava própria: a análise do LLM é demorada e não deve impedir novas coletas."""
+    return _exclusive(EVALUATION_LOCK)
 
 
 class Leadership:

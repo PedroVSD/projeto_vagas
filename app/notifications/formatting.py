@@ -7,103 +7,81 @@ from zoneinfo import ZoneInfo
 
 from app.core.runtime_config import get_config
 
+MODALITY = {
+    "remoto": "Remoto",
+    "remoto_brasil": "Remoto (Brasil/LatAm)",
+    "hibrido": "Híbrido",
+    "presencial": "Presencial",
+}
+SENIORITY = {
+    "intern": "Estágio",
+    "trainee": "Trainee",
+    "entry_level": "Entry-level",
+    "junior": "Júnior",
+    "pleno": "Pleno",
+    "senior": "Sênior",
+    "staff": "Staff",
+}
+CLASSIFICATION = {
+    "excelente": "excelente",
+    "muito_relevante": "muito relevante",
+    "relevante": "relevante",
+    "talvez_relevante": "talvez relevante",
+    "ignorar": "pouco relevante",
+}
+PENALTY = {
+    "presencial": "vaga presencial",
+    "nao_tecnica": "título com termo não técnico",
+    "sem_perfil_tecnico": "sem área ou tecnologias do seu perfil",
+}
+
+
+def _shorten(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _penalty_label(key: str) -> str:
+    if key.startswith("experiencia_"):
+        return f"pede {key.split('_')[1]}+ anos de experiência"
+    return PENALTY.get(key, key.replace("_", " "))
+
 
 def format_job_message(job: dict, score: dict | None = None) -> tuple[str, str]:
-    """Retorna (subject, body) para email/telegram.
-
-    job: {title, company, location, modality, seniority,
-          technologies, url, description, first_seen_at}
-    score: {final_score, classification, breakdown}
-    """
+    """Retorna (assunto, corpo) curtos, em texto puro, para email e Telegram."""
     # mensagem pronta (ex.: digest)
     if job.get("body"):
         return job.get("subject") or "Job Finder", job["body"]
 
+    score = score or {}
+    llm = score.get("llm") or (score.get("tech_breakdown") or {}).get("llm") or {}
     title = job.get("title") or "Vaga"
     company = job.get("company") or job.get("company_name") or "Empresa"
-    url = job.get("url") or ""
-    loc = job.get("location") or "Não informado"
-    modality = job.get("modality") or "Não informado"
-    seniority = job.get("seniority") or "Não informado"
-    techs = job.get("technologies") or []
-    score_val = score.get("final_score") if score else job.get("score")
-    classification = score.get("classification") if score else job.get("classification")
+    final = score.get("final_score")
+    subject = f"{title} — {company}" + (f" [{final}/100]" if final is not None else "")
 
-    # Por que é relevante = techs + area
-    reasons = []
+    modality, seniority = job.get("modality"), job.get("seniority")
+    facts = [
+        CLASSIFICATION.get(score.get("classification") or "", "").capitalize(),
+        MODALITY.get(modality or "", modality),
+        SENIORITY.get(seniority or "", seniority),
+        job.get("location"),
+    ]
+    lines = [" · ".join(f for f in facts if f)]
+
+    techs = [str(t) for t in (llm.get("matching_skills") or job.get("technologies") or [])]
+    if llm.get("reason"):
+        lines += ["", f"Por que combina: {_shorten(llm['reason'], 400)}"]
     if techs:
-        reasons.extend(techs[:5])
-    area = None
-    if score and score.get("area_breakdown", {}).get("area"):
-        area = score["area_breakdown"]["area"]
-        reasons.append(area)
-    reasons = list(dict.fromkeys(reasons))  # dedup
+        lines += ["", f"Tecnologias: {', '.join(techs[:6])}"]
+    missing = [str(m) for m in (llm.get("missing_requirements") or [])[:4]]
+    missing += [_penalty_label(k) for k in score.get("penalties") or {}]
+    if missing:
+        lines.append(f"O que falta: {_shorten(', '.join(missing), 300)}")
 
-    # Gaps: techs faltantes? simplificado: se não tem AWS etc.,
-    # mas spec quer gaps reais — deixamos placeholder
-    gaps = []
-    if score and score.get("penalties"):
-        gaps = list(score["penalties"].keys())
-    if not gaps:
-        # inferir gaps: tecnologias populares não presentes
-        popular = ["AWS", "Docker", "Kubernetes", "Python", "FastAPI"]
-        gaps = [p for p in popular if p not in (techs or [])][:2]
-
-    subject = (
-        f"{title} — {company} [{score_val}/100]"
-        if score_val is not None
-        else f"{title} — {company}"
-    )
-
-    # Data encontrada - formato brasileiro configurável via YAML/env
-    raw_date = job.get("first_seen_at") or job.get("created_at")
-    date_str = format_br_date(raw_date)
-
-    # LLM analysis se disponível (score["llm"] ou tech_breakdown["llm"])
-    llm = None
-    if score and score.get("llm"):
-        llm = score["llm"]
-    elif (
-        score
-        and isinstance(score.get("tech_breakdown"), dict)
-        and score["tech_breakdown"].get("llm")
-    ):
-        llm = score["tech_breakdown"]["llm"]
-    elif job.get("score") and isinstance(job["score"], dict) and job["score"].get("llm"):
-        llm = job["score"]["llm"]
-    llm_block = ""
-    if llm:
-        rec = llm.get("recommendation", "N/A")
-        reason = llm.get("reason", "")
-        overall = llm.get("overall_match", "")
-        matching = ", ".join(llm.get("matching_skills", [])[:4])
-        missing = ", ".join(llm.get("missing_requirements", [])[:3])
-        llm_block = f"\nAnálise LLM ({overall}/100 - {rec}):\n{reason}\n"
-        if matching:
-            llm_block += f"Skills: {matching}\n"
-        if missing:
-            llm_block += f"Faltantes: {missing}\n"
-
-    body = f"""**{title} — {company}**
-
-Score: {score_val if score_val is not None else "N/A"}/100 ({classification or "N/A"})
-Modalidade: {modality}
-Localização: {loc}
-Senioridade: {seniority}
-
-Por que é relevante:
-{chr(10).join(f"- {r}" for r in reasons) if reasons else "- Aderência técnica"}
-
-Gaps:
-{chr(10).join(f"- {g}" for g in gaps) if gaps else "- Nenhum gap crítico"}
-{llm_block}
-Candidatura: {url}
-
-Data encontrada: {date_str}
-"""
-
-    # Telegram markdown, Email plain — mesmo body serve para ambos
-    return subject, body
+    found = format_br_date(job.get("first_seen_at") or job.get("created_at"))
+    lines += ["", f"Candidatura: {job.get('url') or ''}", f"Encontrada em {found}"]
+    return subject, "\n".join(lines).strip()
 
 
 def format_br_date(value) -> str:

@@ -44,6 +44,7 @@ def test_run_digest_no_provider():
         patch("app.notifications.service.build_digest") as mock_digest,
     ):
         mock_db = Mock()
+        mock_db.query.return_value.join.return_value.filter.return_value.all.return_value = []
         mock_session_cls.return_value = mock_db
         mock_digest.return_value = {
             "total": 10,

@@ -113,7 +113,7 @@ def test_score_service_calls_llm_when_candidate():
 
         # garante threshold baixo para candidatar
         get_settings.cache_clear()
-        score = score_and_persist(mock_db, mock_job)
+        score = score_and_persist(mock_db, mock_job, call_llm=True)
         # llm_score deve ser preenchido
         assert score.llm_score == 88
         # final deve ser média ponderada
@@ -151,7 +151,7 @@ def test_score_service_no_llm_when_low_score():
         mock_provider.is_enabled.return_value = True
         mock_factory.return_value = mock_provider
 
-        score = score_and_persist(mock_db, mock_job)
+        score = score_and_persist(mock_db, mock_job, call_llm=True)
         # heuristic baixo -> llm_score None, não chamou
         assert score.llm_score is None
         mock_provider.classify.assert_not_called()

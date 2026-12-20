@@ -70,6 +70,7 @@ def notify_job(
     first_seen = job.first_seen_at
     company = job.company.name if job.company else "Empresa"
     payload = {
+        "job_id": job.id,
         "title": job.title,
         "company": company,
         "company_name": company,
@@ -111,7 +112,7 @@ def notify_job(
 
 
 def build_digest(db: Session, limit: int | None = None) -> dict[str, Any]:
-    """Estatísticas gerais + melhores vagas que ainda não foram enviadas."""
+    """Estatísticas gerais + melhores vagas novas que ainda não foram enviadas."""
     from app.scoring.filters import is_relevant
 
     cfg = get_config()
@@ -122,8 +123,9 @@ def build_digest(db: Session, limit: int | None = None) -> dict[str, Any]:
     candidates = (
         db.query(Job, JobScore)
         .join(JobScore, Job.id == JobScore.job_id)
-        .filter(final >= cfg.score_threshold, Job.id.not_in(already_sent))
-        .order_by(final.desc(), Job.first_seen_at.desc())
+        .filter(final >= cfg.score_threshold, Job.status == "new", Job.id.not_in(already_sent))
+        # as que ainda esperam a análise ficam por último
+        .order_by(JobScore.evaluated_at.is_(None), final.desc(), Job.first_seen_at.desc())
     )
     top: list[dict[str, Any]] = []
     for job, score in candidates.yield_per(100):
@@ -183,10 +185,11 @@ def format_digest(digest: dict[str, Any]) -> tuple[str, str]:
 def send_digest(db: Session, digest: dict[str, Any], providers: list) -> dict[str, bool]:
     """Envia o digest e registra as vagas incluídas, para não repeti-las."""
     subject, body = format_digest(digest)
+    job_ids = [item["job_id"] for item in digest["top"]]
     results: dict[str, bool] = {}
     for provider in providers:
         try:
-            sent = bool(provider.send({"subject": subject, "body": body}))
+            sent = bool(provider.send({"subject": subject, "body": body, "job_ids": job_ids}))
         except Exception as e:
             logger.warning("Digest falhou em %s: %s", provider.name, type(e).__name__)
             sent = False

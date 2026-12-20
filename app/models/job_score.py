@@ -35,6 +35,14 @@ class JobScore(Base):
         String(50), nullable=True
     )  # excelente, muito_relevante...
 
+    # quando a vaga passou pela etapa do LLM (mesmo que ele estivesse desligado ou falhasse);
+    # só depois disso ela pode virar aviso imediato
+    evaluated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # versão das regras usadas na nota: ao mudar, as antigas são recalculadas sozinhas
+    rules_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
     )

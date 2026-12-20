@@ -6,7 +6,7 @@
 
   const state = {
     view: "dashboard",
-    jobs: { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", match: "", threshold: "" },
+    jobs: { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", match: "", status: "", threshold: "" },
     jobsItems: [],
     notif: { offset: 0, limit: 20, total: 0, items: [] },
     sources: [],
@@ -18,6 +18,7 @@
   const pageMeta = {
     dashboard: ["Dashboard", "Visão geral da operação, saúde do sistema e últimas execuções"],
     jobs: ["Vagas", "Consulte recomendações, liste vagas e faça busca textual"],
+    applications: ["Candidaturas", "Vagas que você salvou, enviou ou descartou"],
     sources: ["Fontes", "De onde as vagas vêm: adicione, teste e colete"],
     notifications: ["Notificações", "Providers, digest e histórico de envios"],
     llm: ["Scoring / LLM", "Status do provedor, classificação e recomputação de scores"],
@@ -71,6 +72,9 @@
 
   const MODALITY = { remoto: "Remoto", remoto_brasil: "Remoto (BR/LatAm)", hibrido: "Híbrido", presencial: "Presencial" };
   const SENIORITY = { intern: "Estágio", trainee: "Trainee", entry_level: "Entry-level", junior: "Júnior", pleno: "Pleno", senior: "Sênior", staff: "Staff" };
+
+  const STATUS = { new: "Nova", saved: "Salva", applied: "Candidatei", interview: "Entrevista", closed: "Encerrada", dismissed: "Descartada" };
+  const STATUS_DONE = { new: "Vaga voltou para as novas.", saved: "Vaga salva.", applied: "Candidatura registrada.", interview: "Entrevista registrada.", closed: "Candidatura encerrada.", dismissed: "Vaga descartada." };
 
   /* descrições podem vir em HTML: mostra só o texto (DOMParser não executa nada) */
   const plain = (html) => {
@@ -196,6 +200,7 @@
   const loaders = {
     dashboard: loadDashboard,
     jobs: loadJobs,
+    applications: loadApplications,
     sources: loadSources,
     notifications: loadNotifications,
     llm: loadLlm,
@@ -307,19 +312,28 @@
     }
   }
 
+  function discardCell(run) {
+    const reasons = Object.entries(run.discard_reasons || {});
+    if (!reasons.length) return fmtNum(run.discarded);
+    return `<details class="reasons"><summary>${fmtNum(run.discarded)}</summary>
+      <ul>${reasons.map(([reason, n]) => `<li>${fmtNum(n)} ${esc(reason)}</li>`).join("")}</ul></details>`;
+  }
+
   function renderRuns(runs) {
     if (!runs.length) {
       $("#dashRuns").innerHTML = '<div class="empty">Nenhuma execução registrada neste processo. Rode o pipeline para gerar métricas.</div>';
       return;
     }
     $("#dashRuns").innerHTML = `<table>
-      <thead><tr><th>Quando</th><th>Coletadas</th><th>Novas</th><th>Duplicadas</th><th>Erros</th><th>Tempo</th><th>Erros por fonte</th></tr></thead>
+      <thead><tr><th>Quando</th><th>Coletadas</th><th>Novas</th><th>Duplicadas</th><th>Descartadas</th><th>Avisos</th><th>Erros</th><th>Tempo</th><th>Erros por fonte</th></tr></thead>
       <tbody>${runs.slice().reverse().map((r) => `
         <tr>
           <td class="mono">${esc(fmtDate(r.timestamp))}</td>
           <td>${fmtNum(r.collected)}</td>
           <td>${fmtNum(r.new)}</td>
           <td>${fmtNum(r.duplicates)}</td>
+          <td>${discardCell(r)}</td>
+          <td>${fmtNum(r.notifications_sent)}${r.waiting ? `<div class="small muted">${fmtNum(r.waiting)} na fila do LLM</div>` : ""}</td>
           <td>${fmtNum(r.errors)}</td>
           <td>${esc(r.elapsed_s ?? "—")}s</td>
           <td class="mono small">${esc(Object.entries(r.errors_by_source || {}).filter(([, v]) => v).map(([k, v]) => `${k}:${v}`).join(", ") || "—")}</td>
@@ -328,6 +342,78 @@
   }
 
   /* ---------- jobs ---------- */
+
+  /* ações conforme o andamento: novas pedem uma decisão; as outras, o próximo passo */
+  const NEXT = {
+    new: [["saved", "Salvar"], ["applied", "Candidatei"], ["dismissed", "Descartar"]],
+    saved: [["applied", "Candidatei"], ["dismissed", "Descartar"]],
+    applied: [["interview", "Entrevista"], ["closed", "Encerrar"]],
+    interview: [["closed", "Encerrar"]],
+    closed: [],
+    dismissed: [["new", "Restaurar"]],
+  };
+  const statusButtons = (job) => (NEXT[job.status] || []).map(([status, label]) =>
+    `<button class="btn small ghost" data-action="job-status" data-id="${esc(job.id)}" data-status="${status}" type="button">${label}</button>`).join("");
+
+  async function updateJob(id, changes, btn) {
+    setBusy(btn, true, "salvando");
+    try {
+      const job = await api(`/jobs/${encodeURIComponent(id)}`, { method: "PATCH", body: changes });
+      toast(STATUS_DONE[changes.status] || "Anotações salvas.");
+      delete $("#view-applications").dataset.loaded;
+      delete $("#view-jobs").dataset.loaded;
+      delete $("#view-dashboard").dataset.loaded;
+      navigate(state.view, { force: true });
+      return job;
+    } catch (e) {
+      toast(e.message, "err");
+      return null;
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  function applicationCard(job) {
+    const when = job.applied_at ? `Candidatura em ${fmtDate(job.applied_at)}` : `Marcada em ${fmtDate(job.status_changed_at)}`;
+    return `<article class="job">
+      ${scoreTile(job.final_score, job.classification)}
+      <div>
+        <h3>${esc(job.title)}</h3>
+        ${metaLine(job)}
+        ${job.notes ? `<p class="job-notes">${esc(job.notes)}</p>` : ""}
+        <div class="job-note muted">${esc(when)}</div>
+      </div>
+      <div class="job-actions">
+        ${statusButtons(job)}
+        <button class="btn small ghost" data-action="job-detail" data-id="${esc(job.id)}" type="button">Detalhes</button>
+        <a class="btn small" href="${esc(safeUrl(job.url))}" target="_blank" rel="noopener">Ver vaga</a>
+      </div>
+    </article>`;
+  }
+
+  async function loadApplications() {
+    const root = $("#applicationsList");
+    try {
+      const { items } = await api("/jobs/applications");
+      if (!items.length) {
+        root.innerHTML = '<div class="card"><div class="card-body"><div class="empty">Nenhuma vaga marcada ainda. Em Vagas, use Salvar, Candidatei ou Descartar.</div></div></div>';
+        return;
+      }
+      const groups = [["interview", "Entrevistas"], ["applied", "Candidaturas enviadas"], ["saved", "Salvas para ver depois"], ["closed", "Encerradas"], ["dismissed", "Descartadas"]];
+      root.innerHTML = groups.map(([status, title]) => {
+        const jobs = items.filter((j) => j.status === status);
+        if (!jobs.length) return "";
+        const list = jobs.map(applicationCard).join("");
+        const count = `<span class="pill-count">${fmtNum(jobs.length)}</span>`;
+        // o que já terminou fica recolhido
+        return status === "closed" || status === "dismissed"
+          ? `<details class="card mb"><summary class="card-head"><h3>${title}</h3>${count}</summary><div class="card-body flush">${list}</div></details>`
+          : `<div class="card mb"><div class="card-head"><h3>${title}</h3>${count}</div><div class="card-body flush">${list}</div></div>`;
+      }).join("");
+    } catch (e) {
+      root.innerHTML = `<div class="empty">Erro ao carregar candidaturas: ${esc(e.message)}</div>`;
+    }
+  }
 
   function jobCard(job) {
     const techs = Array.isArray(job.technologies) ? job.technologies.slice(0, 7) : [];
@@ -339,9 +425,10 @@
         ${metaLine(job)}
         ${description ? `<p class="job-desc">${esc(description.slice(0, 320))}</p>` : ""}
         ${techs.length ? `<div class="chips">${techs.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>` : ""}
-        <div class="job-note muted">Encontrada em ${esc(fmtDate(job.first_seen_at))}</div>
+        <div class="job-note muted">${job.status && job.status !== "new" ? `<b>${esc(STATUS[job.status])}</b>, ` : ""}Encontrada em ${esc(fmtDate(job.first_seen_at))}</div>
       </div>
       <div class="job-actions">
+        ${statusButtons(job)}
         <button class="btn small ghost" data-action="job-detail" data-id="${esc(job.id)}" type="button">Detalhes</button>
         <a class="btn small" href="${esc(safeUrl(job.url))}" target="_blank" rel="noopener">Ver vaga</a>
       </div>
@@ -349,7 +436,7 @@
   }
 
   async function loadJobs() {
-    const { mode, threshold, limit, seniority, modality, match, q } = state.jobs;
+    const { mode, threshold, limit, seniority, modality, match, status, q } = state.jobs;
     $("#jobsPage").textContent = "—";
     $("#jobsList").innerHTML = '<div class="loader"><span class="spinner"></span> carregando vagas</div>';
     try {
@@ -368,6 +455,7 @@
         if (seniority) params.set("seniority", seniority);
         if (modality) params.set("modality", modality);
         if (match) params.set("match", match);
+        if (status) params.set("status", status);
         data = await api(`/jobs?${params.toString()}`);
       }
       const items = Array.isArray(data) ? data : (data.items || []);
@@ -404,6 +492,13 @@
           ${statusRow("Primeira coleta", fmtDate(job.first_seen_at))}
           ${statusRow("Última coleta", fmtDate(job.last_seen_at))}
         </div>
+        <form id="jobTrackForm" class="stack mt">
+          <div class="field"><label for="trackStatus">Andamento</label>
+            <select id="trackStatus">${Object.entries(STATUS).map(([v, l]) => `<option value="${v}" ${v === job.status ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+          <div class="field"><label for="trackNotes">Anotações</label>
+            <textarea id="trackNotes" rows="3" maxlength="5000" placeholder="Contato, próxima etapa, pretensão...">${esc(job.notes || "")}</textarea></div>
+          <div class="row between"><span class="small muted">${job.applied_at ? `Candidatura em ${esc(fmtDate(job.applied_at))}` : ""}</span><button class="btn small primary" type="submit">Salvar andamento</button></div>
+        </form>
         <div class="divider"></div>
         <p class="job-full">${esc(plain(job.description) || "Sem descrição.")}</p>
         ${detailsBlock("Resposta completa (JSON)", job)}
@@ -411,6 +506,12 @@
         <button class="btn small" data-action="recompute-job" data-id="${esc(job.id)}" type="button">Recomputar score</button>
         <a class="btn small primary" href="${esc(safeUrl(job.url))}" target="_blank" rel="noopener">Ver vaga</a>
       `);
+      $("#jobTrackForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const changes = { notes: $("#trackNotes").value };
+        if ($("#trackStatus").value !== job.status) changes.status = $("#trackStatus").value;
+        if (await updateJob(job.id, changes, e.submitter)) closeModal();
+      });
     } catch (e) {
       openModal("Erro", `<div class="empty">${esc(e.message)}</div>`);
     }
@@ -748,7 +849,9 @@
       if (action === "run-digest") data = await api("/worker/digest", { method: "POST" });
       if (action === "recompute-all") data = await api("/scoring/recompute-all", { method: "POST" });
       $("#workerOutput").innerHTML = `${detailsBlock(endpoint + " — resposta", data)}`;
-      toast(`${endpoint} concluído.`);
+      toast(action === "run-pipeline" || action === "ingest-all"
+        ? "Coleta concluída. A análise do LLM e os avisos continuam em segundo plano."
+        : `${endpoint} concluído.`);
       if (state.view === "dashboard") loadDashboard();
       if (state.view === "worker") loadWorker();
     } catch (e) {
@@ -836,6 +939,8 @@
       removeSource(btn.dataset.source, btn.dataset.label);
     } else if (action === "job-detail") {
       openJobDetail(btn.dataset.id);
+    } else if (action === "job-status") {
+      updateJob(btn.dataset.id, { status: btn.dataset.status }, btn);
     } else if (action === "recompute-job") {
       recomputeJob(btn.dataset.id, btn);
     } else if (action === "go-jobs") {
@@ -870,8 +975,9 @@
     state.jobs.seniority = $("#jobsSeniority").value;
     state.jobs.modality = $("#jobsModality").value;
     state.jobs.match = $("#jobsMatch").value;
+    state.jobs.status = $("#jobsStatus").value;
     // estes filtros só existem na listagem completa
-    if (state.jobs.mode === "recommended" && (state.jobs.seniority || state.jobs.modality || state.jobs.match)) {
+    if (state.jobs.mode === "recommended" && (state.jobs.seniority || state.jobs.modality || state.jobs.match || state.jobs.status)) {
       state.jobs.mode = $("#jobsMode").value = "all";
     }
     state.jobs.threshold = $("#jobsThreshold").value;
@@ -885,9 +991,10 @@
     $("#jobsSeniority").value = "";
     $("#jobsModality").value = "";
     $("#jobsMatch").value = "";
+    $("#jobsStatus").value = "";
     $("#jobsThreshold").value = "";
     $("#jobsLimit").value = 20;
-    state.jobs = { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", match: "", threshold: "" };
+    state.jobs = { mode: "recommended", offset: 0, limit: 20, total: 0, q: "", seniority: "", modality: "", match: "", status: "", threshold: "" };
     loadJobs();
   });
   $("#jobsQ").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#jobsApply").click(); });

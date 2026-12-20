@@ -16,6 +16,10 @@ if TYPE_CHECKING:
     from app.models.notification import Notification
 
 
+# andamento da candidatura
+JOB_STATUSES = ("new", "saved", "applied", "interview", "closed", "dismissed")
+
+
 class Job(Base):
     __tablename__ = "jobs"
 
@@ -39,6 +43,15 @@ class Job(Base):
     )  # intern, junior, pleno...
     technologies: Mapped[list[str] | None] = mapped_column(ARRAY(String), nullable=True)
     raw_payload: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+    status: Mapped[str] = mapped_column(
+        String(20), default="new", server_default="new", nullable=False, index=True
+    )
+    status_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
