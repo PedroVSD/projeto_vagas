@@ -9,6 +9,7 @@ from app.core.runtime_config import get_config
 from app.models.job import Job
 from app.models.job_score import JobScore
 from app.schemas.job import JobListResponse, JobResponse, JobStatus, JobUpdate
+from app.services import tracking
 from app.services.applications import set_status
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
@@ -88,6 +89,12 @@ def applications(db: Session = Depends(get_db)):
     query = db.query(Job).filter(Job.status != "new")
     items = _with_details(query).order_by(Job.status_changed_at.desc()).limit(500).all()
     return JobListResponse(items=items, total=query.count())
+
+
+@router.get("/stats", summary="Números das candidaturas")
+def application_stats(db: Session = Depends(get_db)):
+    """Andamento, candidaturas por semana e aproveitamento por fonte e região."""
+    return tracking.stats(db)
 
 
 @router.get("/{job_id}", response_model=JobResponse, summary="Detalhe da vaga")

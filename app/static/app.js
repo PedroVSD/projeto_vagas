@@ -93,7 +93,7 @@
   const metaLine = (job) => {
     const company = job.company_name || job.company;
     return `<div class="job-meta">${company ? `<span class="company">${esc(company)}</span>` : ""}
-      ${[job.location, MODALITY[job.modality] || job.modality, SENIORITY[job.seniority] || job.seniority].filter(Boolean).map((v) => `<span>${esc(v)}</span>`).join("")}</div>`;
+      ${[...new Set([job.location, MODALITY[job.modality] || job.modality, SENIORITY[job.seniority] || job.seniority].filter(Boolean))].map((v) => `<span>${esc(v)}</span>`).join("")}</div>`;
   };
 
   const toast = (message, type = "ok") => {
@@ -163,9 +163,18 @@
     $("#modalTitle").textContent = title;
     $("#modalBody").innerHTML = bodyHtml;
     $("#modalFoot").innerHTML = footHtml;
-    $("#modalBackdrop").classList.add("open");
+    const backdrop = $("#modalBackdrop");
+    if (!backdrop.classList.contains("open")) openModal.returnTo = document.activeElement;
+    backdrop.classList.add("open");
+    $("#modalClose").focus();
   };
-  const closeModal = () => $("#modalBackdrop").classList.remove("open");
+  const closeModal = () => {
+    const backdrop = $("#modalBackdrop");
+    if (!backdrop.classList.contains("open")) return;
+    backdrop.classList.remove("open");
+    // devolve o foco a quem abriu, se ainda estiver na tela
+    if (openModal.returnTo?.isConnected) openModal.returnTo.focus();
+  };
 
   const showJsonModal = (title, data) => {
     openModal(title, jsonBlock(data));
@@ -373,15 +382,21 @@
     }
   }
 
-  function applicationCard(job) {
+  const DAY = 86400000;
+  const daysSince = (v) => v ? Math.floor((Date.now() - new Date(v).getTime()) / DAY) : null;
+  const plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : many}`;
+
+  function applicationCard(job, followupDays) {
     const when = job.applied_at ? `Candidatura em ${fmtDate(job.applied_at)}` : `Marcada em ${fmtDate(job.status_changed_at)}`;
+    const idle = daysSince(job.status_changed_at);
+    const stale = followupDays && ["applied", "interview"].includes(job.status) && idle >= followupDays;
     return `<article class="job">
       ${scoreTile(job.final_score, job.classification)}
       <div>
         <h3>${esc(job.title)}</h3>
         ${metaLine(job)}
         ${job.notes ? `<p class="job-notes">${esc(job.notes)}</p>` : ""}
-        <div class="job-note muted">${esc(when)}</div>
+        <div class="job-note muted">${esc(when)}${stale ? ` <span class="badge idle">sem novidade há ${plural(idle, "dia", "dias")}</span>` : ""}</div>
       </div>
       <div class="job-actions">
         ${statusButtons(job)}
@@ -391,25 +406,103 @@
     </article>`;
   }
 
+  /* ---------- números das candidaturas ---------- */
+
+  const dayMonth = (iso) => iso.slice(8, 10) + "/" + iso.slice(5, 7);
+
+  function weekChart(weeks) {
+    const max = Math.max(...weeks.map((w) => w.applied));
+    if (!max) return '<div class="empty">Quando você marcar Candidatei em uma vaga, as semanas aparecem aqui.</div>';
+    const last = weeks.length - 1;
+    const cols = weeks.map((w, i) => {
+      const tip = `Semana de ${dayMonth(w.week)}: ${plural(w.applied, "candidatura", "candidaturas")}`;
+      // nas pontas, a dica abre para dentro, sem sair da tela
+      const edge = i < 3 ? " left" : i > last - 3 ? " right" : "";
+      return `<div class="wk${edge}" tabindex="0" role="img" aria-label="${esc(tip)}" data-tip="${esc(tip)}">
+        ${i === last && w.applied ? `<span class="wk-value">${fmtNum(w.applied)}</span>` : ""}
+        <i style="height:${w.applied / max * 100}%"></i></div>`;
+    }).join("");
+    const labels = weeks.map((w, i) => `<span>${i % 2 === last % 2 ? dayMonth(w.week) : ""}</span>`).join("");
+    return `<div class="week-chart">
+        <div class="wk-max"><span>${fmtNum(max)}</span></div>
+        <div class="wk-bars">${cols}</div>
+        <div class="wk-labels" aria-hidden="true">${labels}</div>
+      </div>
+      <details class="raw"><summary>Ver em tabela</summary>
+        <table><thead><tr><th>Semana de</th><th>Candidaturas</th></tr></thead>
+        <tbody>${weeks.map((w) => `<tr><td>${dayMonth(w.week)}</td><td>${fmtNum(w.applied)}</td></tr>`).join("")}</tbody></table>
+      </details>`;
+  }
+
+  function regionTable(regions) {
+    const rows = [["collected", "Vagas coletadas"], ["recommended", "No seu perfil"], ["applied", "Candidaturas"], ["interviews", "Entrevistas"]];
+    return `<table class="compare">
+      <thead><tr><th></th><th>Brasil</th><th>Exterior</th></tr></thead>
+      <tbody>${rows.map(([k, label]) => `<tr><td>${label}</td><td>${fmtNum(regions.brasil[k])}</td><td>${fmtNum(regions.exterior[k])}</td></tr>`).join("")}</tbody>
+    </table>
+    <p class="small muted">Exterior: vagas com local fora do Brasil, ou de fontes internacionais quando o local não é informado.</p>`;
+  }
+
+  function sourceTable(sources) {
+    if (!sources.length) return '<div class="empty">Nenhuma vaga coletada ainda.</div>';
+    return `<table>
+      <thead><tr><th>Fonte</th><th>Coletadas</th><th>No seu perfil</th><th>Candidaturas</th><th>Entrevistas</th></tr></thead>
+      <tbody>${sources.map((r) => {
+        const share = r.collected ? r.recommended / r.collected * 100 : 0;
+        return `<tr>
+          <td>${esc(r.label)}<div class="small muted">${esc(r.group)}</div></td>
+          <td>${fmtNum(r.collected)}</td>
+          <td><div class="share"><span>${fmtNum(r.recommended)}</span><span class="share-track" title="${Math.round(share)}% das coletadas"><i style="width:${share}%"></i></span><span class="small muted">${Math.round(share)}%</span></div></td>
+          <td>${fmtNum(r.applied)}</td>
+          <td>${fmtNum(r.interviews)}</td>
+        </tr>`;
+      }).join("")}</tbody>
+    </table>`;
+  }
+
+  function trackingSummary(s) {
+    const st = s.by_status;
+    const rate = s.applied_total ? Math.round(s.interviews_total / s.applied_total * 100) : null;
+    return `<div class="kpi-grid">
+        <div class="kpi"><div class="label">Candidaturas enviadas</div><div class="value">${fmtNum(s.applied_total)}</div><div class="hint">${plural(st.applied + st.interview, "em andamento", "em andamento")}</div></div>
+        <div class="kpi"><div class="label">Entrevistas</div><div class="value">${fmtNum(s.interviews_total)}</div><div class="hint">${rate === null ? "nenhuma candidatura ainda" : `${rate}% das candidaturas`}</div></div>
+        <div class="kpi"><div class="label">Sem novidade</div><div class="value">${fmtNum(s.stale)}</div><div class="hint">há ${plural(s.followup_days, "dia", "dias")} ou mais</div></div>
+        <div class="kpi"><div class="label">Salvas</div><div class="value">${fmtNum(st.saved)}</div><div class="hint">esperando candidatura</div></div>
+      </div>
+      <div class="grid two-col mb">
+        <div class="card">
+          <div class="card-head"><h3>Candidaturas por semana</h3><span class="pill-count">últimas ${s.weeks.length} semanas</span></div>
+          <div class="card-body">${weekChart(s.weeks)}</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Brasil e exterior</h3></div>
+          <div class="card-body">${regionTable(s.regions)}</div>
+        </div>
+      </div>`;
+  }
+
   async function loadApplications() {
     const root = $("#applicationsList");
     try {
-      const { items } = await api("/jobs/applications");
+      const [{ items }, stats] = await Promise.all([api("/jobs/applications"), api("/jobs/stats")]);
+      const summary = trackingSummary(stats);
+      const sources = `<details class="card mt"><summary class="card-head"><h3>Por fonte</h3><span class="pill-count">de onde vêm as vagas que você aproveita</span></summary>
+        <div class="card-body table-wrap">${sourceTable(stats.sources)}</div></details>`;
       if (!items.length) {
-        root.innerHTML = '<div class="card"><div class="card-body"><div class="empty">Nenhuma vaga marcada ainda. Em Vagas, use Salvar, Candidatei ou Descartar.</div></div></div>';
+        root.innerHTML = summary + '<div class="card"><div class="card-body"><div class="empty">Nenhuma vaga marcada ainda. Em Vagas, use Salvar, Candidatei ou Descartar.</div></div></div>' + sources;
         return;
       }
       const groups = [["interview", "Entrevistas"], ["applied", "Candidaturas enviadas"], ["saved", "Salvas para ver depois"], ["closed", "Encerradas"], ["dismissed", "Descartadas"]];
-      root.innerHTML = groups.map(([status, title]) => {
+      root.innerHTML = summary + groups.map(([status, title]) => {
         const jobs = items.filter((j) => j.status === status);
         if (!jobs.length) return "";
-        const list = jobs.map(applicationCard).join("");
+        const list = jobs.map((j) => applicationCard(j, stats.followup_days)).join("");
         const count = `<span class="pill-count">${fmtNum(jobs.length)}</span>`;
         // o que já terminou fica recolhido
         return status === "closed" || status === "dismissed"
           ? `<details class="card mb"><summary class="card-head"><h3>${title}</h3>${count}</summary><div class="card-body flush">${list}</div></details>`
           : `<div class="card mb"><div class="card-head"><h3>${title}</h3>${count}</div><div class="card-body flush">${list}</div></div>`;
-      }).join("");
+      }).join("") + sources;
     } catch (e) {
       root.innerHTML = `<div class="empty">Erro ao carregar candidaturas: ${esc(e.message)}</div>`;
     }
@@ -825,6 +918,9 @@
         statusRow("Coleta ao iniciar", s.collect_on_start ? "sim" : "não", s.collect_on_start ? "ok" : "warn"),
         statusRow("Próxima coleta", fmtDate(s.process?.next_pipeline), "ok"),
         statusRow("Próximo digest", fmtDate(s.process?.next_digest), "ok"),
+        statusRow("Lembretes", s.followup_enabled ? `após ${s.followup_days} dias sem novidade` : "desativados", s.followup_enabled ? "ok" : "warn"),
+        statusRow("Próximo lembrete", fmtDate(s.process?.next_followup), "ok"),
+        statusRow("Próximo resumo semanal", s.weekly_summary_enabled ? fmtDate(s.process?.next_weekly) : "desativado", s.weekly_summary_enabled ? "ok" : "warn"),
       ].join("") + (s.process && !s.process.leader
         ? '<div class="divider"></div><p class="small muted">A agenda está a cargo de outro processo (worker).</p>' : "");
     } catch (e) {
@@ -838,6 +934,8 @@
       "ingest-all": ["POST /sources/ingest", "coletando fontes"],
       "run-digest": ["POST /worker/digest", "executando digest"],
       "recompute-all": ["POST /scoring/recompute-all", "recomputando scores"],
+      "run-followup": ["POST /worker/followup", "enviando lembrete"],
+      "run-weekly": ["POST /worker/weekly", "enviando resumo semanal"],
     };
     const [endpoint, busyLabel] = labels[action] || ["ação", "processando"];
     setBusy(btn, true, busyLabel);
@@ -848,10 +946,19 @@
       if (action === "ingest-all") data = await api("/sources/ingest", { method: "POST" });
       if (action === "run-digest") data = await api("/worker/digest", { method: "POST" });
       if (action === "recompute-all") data = await api("/scoring/recompute-all", { method: "POST" });
+      if (action === "run-followup") data = await api("/worker/followup", { method: "POST" });
+      if (action === "run-weekly") data = await api("/worker/weekly", { method: "POST" });
       $("#workerOutput").innerHTML = `${detailsBlock(endpoint + " — resposta", data)}`;
-      toast(action === "run-pipeline" || action === "ingest-all"
-        ? "Coleta concluída. A análise do LLM e os avisos continuam em segundo plano."
-        : `${endpoint} concluído.`);
+      const sentTo = Object.entries(data?.sent || {}).filter(([, ok]) => ok).map(([name]) => name);
+      const done = {
+        "run-pipeline": "Coleta concluída. A análise do LLM e os avisos continuam em segundo plano.",
+        "ingest-all": "Coleta concluída. A análise do LLM e os avisos continuam em segundo plano.",
+        "run-followup": data?.jobs === 0 ? "Nenhuma candidatura parada: nada foi enviado."
+          : sentTo.length ? `Lembrete enviado por ${sentTo.join(" e ")}.` : "Lembrete não enviado: confira o Telegram ou o email.",
+        "run-weekly": sentTo.length ? `Resumo semanal enviado por ${sentTo.join(" e ")}.` : "Resumo não enviado: confira o Telegram ou o email.",
+      };
+      const wanted = action === "run-weekly" || (action === "run-followup" && data?.jobs !== 0);
+      toast(done[action] || `${endpoint} concluído.`, wanted && !sentTo.length ? "err" : "ok");
       if (state.view === "dashboard") loadDashboard();
       if (state.view === "worker") loadWorker();
     } catch (e) {
@@ -924,7 +1031,7 @@
     const btn = e.target.closest("[data-action]");
     if (!btn) return;
     const action = btn.dataset.action;
-    if (action === "run-pipeline" || action === "ingest-all" || action === "run-digest" || action === "recompute-all") {
+    if (["run-pipeline", "ingest-all", "run-digest", "recompute-all", "run-followup", "run-weekly"].includes(action)) {
       runAction(action, btn);
     } else if (action === "ingest-selected") {
       ingestSelected(btn);

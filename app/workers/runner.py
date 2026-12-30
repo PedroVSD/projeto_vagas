@@ -142,3 +142,28 @@ def run_score_refresh() -> None:
 
     with SessionLocal() as db:
         refresh_outdated_scores(db)
+
+
+def _send_tracking(kind: str) -> dict[str, Any]:
+    from app.notifications import service as notifications
+    from app.services import tracking
+
+    send = tracking.send_followups if kind == "followup" else tracking.send_weekly
+    with SessionLocal() as db:
+        providers = notifications.get_enabled_providers()
+        if not providers:
+            logger.info("%s não enviado: nenhum provider habilitado", kind)
+            return {"sent": {}}
+        result = send(db, providers)
+    logger.info("%s: %s", kind, result)
+    return result
+
+
+def run_followup() -> dict[str, Any]:
+    """Lembra candidaturas sem novidade há alguns dias."""
+    return _send_tracking("followup")
+
+
+def run_weekly() -> dict[str, Any]:
+    """Resumo semanal das candidaturas."""
+    return _send_tracking("weekly")

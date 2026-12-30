@@ -184,6 +184,22 @@ Serviços iniciados:
 
 As migrações Alembic são executadas automaticamente no start do container da API.
 
+### Backup do banco
+
+O serviço `backup` sobe junto e grava um `pg_dump` por dia em `./backups`, guardando os últimos 14 dias (`BACKUP_KEEP_DAYS` no `.env` muda o prazo). Os arquivos ficam com o usuário de UID 1000; se o seu for outro, defina `BACKUP_UID` e `BACKUP_GID`. A pasta não vai para o Git, porque tem suas candidaturas e anotações.
+
+```bash
+# backup na hora
+docker compose exec backup sh /backup.sh now
+
+# restaurar (substitui o conteúdo atual do banco)
+docker compose stop api
+docker compose exec -T db pg_restore -U postgres -d job_finder --clean --if-exists < backups/job_finder_AAAA-MM-DD_HHMM.dump
+docker compose start api
+```
+
+Guarde uma cópia fora do computador de vez em quando: o backup na mesma máquina não protege contra perda do disco.
+
 ### Worker / scheduler
 
 ```bash
@@ -256,12 +272,12 @@ Views disponíveis:
 
 - **Dashboard:** KPIs, classificação por score, execuções recentes e saúde dos componentes.
 - **Vagas:** recomendadas, listagem paginada com filtros e busca textual.
-- **Candidaturas:** vagas salvas, enviadas, em entrevista, encerradas e descartadas, com anotações.
+- **Candidaturas:** números do acompanhamento (candidaturas, entrevistas, paradas e salvas), candidaturas por semana, Brasil e exterior, aproveitamento por fonte e as listas de vagas salvas, enviadas, em entrevista, encerradas e descartadas, com anotações.
 - **Fontes:** adicionar, testar, pausar e remover fontes; coleta individual ou em lote.
 - **Notificações:** providers, digest, histórico e envio de teste.
 - **Scoring / LLM:** status do provider, classificação manual e recomputação.
 - **Configurações:** todas as opções do projeto, com validação e restauração por campo.
-- **Worker:** status do scheduler e execução manual do pipeline/digest.
+- **Worker:** status do scheduler e execução manual do pipeline, do digest, do lembrete e do resumo semanal.
 - **Sistema:** health, observabilidade, métricas e resposta do root.
 
 ### Como testar a API com o frontend
@@ -304,6 +320,13 @@ Implementadas via interface `NotificationProvider`:
 Cada notificação traz título, empresa, nota, modalidade, senioridade, local, por que combina, o que falta e o link de candidatura.
 
 No Telegram, os botões **Salvar**, **Candidatei** e **Descartar** atualizam a vaga no painel; tocar de novo no mesmo botão desfaz. A aplicação consulta o Telegram, então nada fica exposto à internet, e só o chat configurado é aceito. O bot não pode ter webhook nem ser lido por outro programa ao mesmo tempo.
+
+Acompanhamento das candidaturas, no horário do resumo diário (mais 5 minutos):
+
+- **Lembrete:** candidaturas e entrevistas sem mudança há 10 dias (configurável) vêm numa mensagem com os botões **Entrevista** e **Encerrada**. Se nada mudar, o lembrete volta no mesmo intervalo.
+- **Resumo semanal:** no dia escolhido em Configurações → Agenda, mostra candidaturas, entrevistas e encerradas dos últimos 7 dias, quantas foram para vagas do exterior e o que está parado.
+
+"Exterior" vem do local da vaga; sem local, vale a fonte (internacional ou brasileira).
 
 ---
 

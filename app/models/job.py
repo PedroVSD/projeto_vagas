@@ -51,6 +51,9 @@ class Job(Base):
         DateTime(timezone=True), nullable=True
     )
     applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    interview_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # último lembrete de candidatura parada
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     first_seen_at: Mapped[datetime] = mapped_column(

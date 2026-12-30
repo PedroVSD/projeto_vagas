@@ -26,6 +26,15 @@ MODALITIES: list[Option] = [
     ("hibrido", "Híbrido"),
     ("presencial", "Presencial"),
 ]
+WEEKDAYS: list[Option] = [
+    ("mon", "Segunda"),
+    ("tue", "Terça"),
+    ("wed", "Quarta"),
+    ("thu", "Quinta"),
+    ("fri", "Sexta"),
+    ("sat", "Sábado"),
+    ("sun", "Domingo"),
+]
 AREAS = {
     "mlops": "MLOps",
     "ml_engineering": "Engenharia de ML",
@@ -303,7 +312,8 @@ SECTIONS: list[dict[str, Any]] = [
     {
         "id": "schedule",
         "title": "Agenda",
-        "help": "Coleta automática e resumo diário. Mudanças valem em até 20 segundos.",
+        "help": "Coleta automática, resumo diário, lembretes e resumo semanal. "
+        "Mudanças valem em até 20 segundos.",
         "fields": [
             _f("scheduler_enabled", "bool", "Coletar automaticamente", "Também liga o resumo."),
             _f("scheduler_interval_minutes", "int", "Intervalo entre coletas", unit="min"),
@@ -311,6 +321,26 @@ SECTIONS: list[dict[str, Any]] = [
             _f("digest_enabled", "bool", "Enviar resumo diário"),
             _f("digest_time", "time", "Horário do resumo"),
             _f("digest_limit", "int", "Vagas por resumo"),
+            _f(
+                "followup_enabled",
+                "bool",
+                "Lembrar candidaturas paradas",
+                "Avisa no horário do resumo, com botões para marcar entrevista ou encerrar.",
+            ),
+            _f(
+                "followup_days",
+                "int",
+                "Lembrar depois de quantos dias sem mudança",
+                "Se nada mudar, o lembrete se repete no mesmo intervalo.",
+                unit="dias",
+            ),
+            _f(
+                "weekly_summary_enabled",
+                "bool",
+                "Enviar resumo semanal das candidaturas",
+                "Candidaturas, entrevistas e vagas do exterior dos últimos 7 dias.",
+            ),
+            _f("weekly_summary_day", "select", "Dia do resumo semanal", options=WEEKDAYS),
             _f("display_timezone", "text", "Fuso horário", "Ex.: America/Sao_Paulo."),
             _f(
                 "display_date_format",

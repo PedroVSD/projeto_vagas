@@ -35,6 +35,7 @@ class JobResponse(JobBase):
     status: JobStatus = "new"
     status_changed_at: datetime | None = None
     applied_at: datetime | None = None
+    interview_at: datetime | None = None
     notes: str | None = None
     first_seen_at: datetime
     last_seen_at: datetime
