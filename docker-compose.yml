@@ -79,6 +79,26 @@ services:
       bash -c "alembic upgrade head && exec python -m app.workers.scheduler"
     profiles: ["scheduler"]
 
+  # Backup diário do banco em ./backups (pg_dump). Restauração: veja o README.
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # mesmo dono da pasta do projeto, para você poder copiar e apagar os arquivos
+    user: "${BACKUP_UID:-1000}:${BACKUP_GID:-1000}"
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      PGDATABASE: job_finder
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ./backups:/backups
+      - ./scripts/backup.sh:/backup.sh:ro
+    entrypoint: ["sh", "/backup.sh"]
+
   # LLM local - Ollama (opcional, Fase 6)
   # Uso: docker compose --profile ollama up -d
   # Baixar modelo: docker exec projeto_vagas-ollama-1 ollama pull llama3.1:8b

@@ -29,9 +29,15 @@ DONE = {
     "saved": "Vaga salva",
     "applied": "Candidatura registrada",
     "dismissed": "Vaga descartada",
+    "interview": "Entrevista registrada",
+    "closed": "Candidatura encerrada",
     "new": "Marcação desfeita",
 }
-_DATA = re.compile(rf"job:(\d{{1,9}}):({'|'.join(BUTTONS)})")
+# botões dos lembretes, além dos de BUTTONS
+FOLLOWUP = ("interview", "closed")
+# repetir o clique desfaz: volta para nova, ou para candidatura enviada
+UNDO = {"interview": "applied", "closed": "applied"}
+_DATA = re.compile(rf"job:(\d{{1,9}}):({'|'.join((*BUTTONS, *FOLLOWUP))})")
 
 
 def apply_click(data: str) -> tuple[str, str | None]:
@@ -43,7 +49,8 @@ def apply_click(data: str) -> tuple[str, str | None]:
         job = db.get(Job, int(match[1]))
         if job is None:
             return "Essa vaga não existe mais", None
-        set_status(job, "new" if job.status == match[2] else match[2])
+        status = match[2]
+        set_status(job, UNDO.get(status, "new") if job.status == status else status)
         db.commit()
         return DONE[job.status], job.status
 

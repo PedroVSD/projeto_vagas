@@ -11,7 +11,7 @@ _APPLIED = ("applied", "interview", "closed")
 
 
 def set_status(job: Job, status: str) -> None:
-    """Muda o andamento e mantém a data da candidatura coerente. Quem chama faz o commit."""
+    """Muda o andamento e mantém as datas coerentes. Quem chama faz o commit."""
     if status not in JOB_STATUSES:
         raise ValueError(f"status desconhecido: {status}")
     if job.status == status:
@@ -23,3 +23,8 @@ def set_status(job: Job, status: str) -> None:
         job.applied_at = job.applied_at or now
     elif status not in _APPLIED:
         job.applied_at = None
+    if status == "interview":
+        job.interview_at = job.interview_at or now
+    elif status != "closed":
+        # voltar para "candidatei" desfaz a entrevista; encerrar mantém o registro
+        job.interview_at = None

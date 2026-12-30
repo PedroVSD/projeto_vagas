@@ -157,6 +157,33 @@ input[type="checkbox"] { width: 17px; height: 17px; flex: none; margin: 0; paddi
 .legend i { display: inline-block; width: 11px; height: 11px; margin-right: 6px; border-radius: 2px; vertical-align: -1px; }
 .job-full { margin: 0; max-width: 75ch; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* Candidaturas: gráfico semanal e tabelas */
+.badge.idle { border-color: var(--ink); color: var(--ink); font-weight: 600; }
+.week-chart { display: grid; grid-template-columns: 28px minmax(0, 1fr); grid-template-rows: 168px auto; column-gap: 10px; }
+.wk-max { position: relative; border-top: 1px dashed var(--line); }
+.wk-max span { position: absolute; top: -9px; right: 0; color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.wk-bars { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 6px; align-items: end; border-top: 1px dashed var(--line); border-bottom: 1px solid var(--ink); }
+.wk { position: relative; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; outline-offset: 0; }
+.wk i { display: block; width: 100%; max-width: 34px; background: var(--ink); border-radius: 4px 4px 0 0; }
+.wk:hover i, .wk:focus-visible i { background: #404040; }
+.wk-value { margin-bottom: 4px; font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.wk::after {
+  content: attr(data-tip); position: absolute; bottom: calc(100% + 6px); left: 50%; z-index: 5; transform: translateX(-50%);
+  display: none; padding: 5px 9px; border-radius: var(--radius); background: var(--ink); color: var(--paper); font-size: 12px; white-space: nowrap;
+  pointer-events: none;
+}
+.wk.left::after { left: 0; transform: none; }
+.wk.right::after { left: auto; right: 0; transform: none; }
+.wk:hover::after, .wk:focus-visible::after { display: block; }
+.wk-labels span { white-space: nowrap; }
+.wk-labels span:last-child { text-align: right; }
+.wk-labels { grid-column: 2; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 6px; padding-top: 6px; color: var(--ink-2); font-size: 11.5px; text-align: center; font-variant-numeric: tabular-nums; }
+table.compare td:not(:first-child), table.compare th:not(:first-child) { text-align: right; width: 28%; }
+table.compare td:not(:first-child) { font-size: 15px; font-weight: 600; }
+.share { display: grid; grid-template-columns: 3.5em minmax(60px, 1fr) 3em; gap: 8px; align-items: center; min-width: 190px; }
+.share-track { height: 8px; background: var(--wash); }
+.share-track i { display: block; height: 100%; background: var(--ink); }
+
 /* Fontes */
 .source-group { padding: 18px 18px 4px; font-size: 12.5px; color: var(--ink-2); }
 .source-card { display: flex; align-items: center; gap: 14px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
@@ -296,6 +323,8 @@ summary.card-head { cursor: pointer; }
   .job .score b { font-size: 20px; }
   .job:not(.compact) .job-actions { grid-column: 2; justify-content: flex-start; max-width: none; }
   .bar-row { grid-template-columns: 96px 1fr 34px; }
+  .week-chart { grid-template-rows: 132px auto; }
+  .wk-bars, .wk-labels { gap: 3px; }
   .source-card { flex-wrap: wrap; }
   .filter-input { width: 100%; }
 }

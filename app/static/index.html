@@ -412,9 +412,11 @@
                 <button class="btn" data-action="run-digest" type="button">Executar digest</button>
                 <button class="btn" data-action="ingest-all" type="button">Coletar fontes</button>
                 <button class="btn" data-action="recompute-all" type="button">Recomputar scores</button>
+                <button class="btn" data-action="run-followup" type="button">Lembrar candidaturas</button>
+                <button class="btn" data-action="run-weekly" type="button">Resumo semanal</button>
               </div>
               <div class="divider"></div>
-              <div class="small muted">A execução pode demorar dependendo do número de fontes e do LLM.</div>
+              <div class="small muted">A coleta pode demorar, conforme o número de fontes e o LLM. Lembrete e resumo semanal são enviados na hora pelo Telegram ou email.</div>
             </div>
           </div>
         </div>
@@ -487,7 +489,7 @@
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="/static/settings.js"></script>
 <script src="/static/app.js"></script>

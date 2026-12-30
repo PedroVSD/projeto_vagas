@@ -39,3 +39,7 @@ config/search_queries.yaml
 
 # Documentação local (não versionada)
 README.full.md
+
+# Backups do banco (contêm suas candidaturas e anotações)
+backups/*
+!backups/.gitkeep

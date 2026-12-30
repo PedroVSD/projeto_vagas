@@ -44,6 +44,8 @@ class TelegramProvider(NotificationProvider):
     def _keyboard(self, payload: dict[str, Any]) -> list[list[dict[str, str]]]:
         if not self.buttons:
             return []
+        if payload.get("buttons"):
+            return payload["buttons"]
         if payload.get("job_id"):
             return [job_buttons(payload["job_id"])]
         # no resumo, uma linha por vaga, com o número dela na lista

@@ -280,6 +280,14 @@ class Settings(BaseSettings):
     digest_time: str = Field(default="08:00")
     digest_limit: int = Field(default=10, ge=1, le=30)
 
+    # Acompanhamento: lembretes e resumo semanal, no horário do digest
+    followup_enabled: bool = Field(default=True)
+    followup_days: int = Field(default=10, ge=1, le=90)
+    weekly_summary_enabled: bool = Field(default=True)
+    weekly_summary_day: Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"] = Field(
+        default="mon"
+    )
+
     # Scheduler (Fase 5) - APScheduler simples, monólito modular
     scheduler_enabled: bool = Field(default=True)
     scheduler_interval_minutes: int = Field(

@@ -21,7 +21,13 @@ from app.core.logging import setup_logging
 from app.core.runtime_config import get_config
 from app.notifications.telegram_bot import TelegramBot
 from app.services import evaluation
-from app.workers.runner import run_digest, run_score_refresh, scheduled_pipeline
+from app.workers.runner import (
+    run_digest,
+    run_followup,
+    run_score_refresh,
+    run_weekly,
+    scheduled_pipeline,
+)
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -78,6 +84,22 @@ class SchedulerManager:
             run_digest,
             lambda: CronTrigger(hour=hour, minute=minute, timezone=cfg.display_timezone),
         )
+        # lembretes e resumo semanal saem alguns minutos depois do digest, sem disputar o envio
+        later = (hour * 60 + minute + 5) % (24 * 60)
+        at = (later // 60, later % 60, cfg.display_timezone)
+        self._apply(
+            "followup",
+            at if active and cfg.followup_enabled else None,
+            run_followup,
+            lambda: CronTrigger(hour=at[0], minute=at[1], timezone=at[2]),
+        )
+        weekly = (*at, cfg.weekly_summary_day)
+        self._apply(
+            "weekly",
+            weekly if active and cfg.weekly_summary_enabled else None,
+            run_weekly,
+            lambda: CronTrigger(day_of_week=weekly[3], hour=at[0], minute=at[1], timezone=at[2]),
+        )
         if active and not self._started_once:
             self._started_once = True
             if cfg.scheduler_collect_on_start:
@@ -110,6 +132,8 @@ class SchedulerManager:
             "leader": self.leadership.is_held,
             "next_pipeline": jobs.get("pipeline"),
             "next_digest": jobs.get("digest"),
+            "next_followup": jobs.get("followup"),
+            "next_weekly": jobs.get("weekly"),
         }
 
 
